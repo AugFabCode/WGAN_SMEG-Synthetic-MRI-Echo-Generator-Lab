@@ -1,13 +1,36 @@
 """Original CEASET architecture, sampling, WGAN-GP loss and training loop."""
 from echo_gen_preprocessing import *
 from echo_gen_preview import PreviewWriter, axial_chunk_axis
-from echo_gen_augmentation import augment_rigid_3d
+from echo_gen_augmentation import augment_rigid_3d, require_isotropic_voxel_spacing
+from echo_gen_preprocessing import _eroded_mask_path
+from functools import lru_cache
+import nibabel as nib
 import tensorflow as tf
 from tensorflow import keras
 from tensorflow.keras import layers, regularizers
 
 
 from echo_gen_control import check_training_stop
+
+@lru_cache(maxsize=512)
+def _validate_case_all_plane_rotation_spacing(case_id: str) -> tuple[float, float, float]:
+    """Read the actual prepared mask's NIfTI affine once per subject.
+
+    Cache keys do not expose trustworthy physical voxel spacing, so never
+    assume isotropy based on H/W/D patch array dimensions alone.
+    """
+    mask_path = _eroded_mask_path(str(case_id), CFG)
+    if not mask_path.is_file():
+        raise FileNotFoundError(
+            f"{case_id}: cannot verify isotropic voxels without prepared mask {mask_path}"
+        )
+    image = nib.load(str(mask_path))
+    spacing = nib.affines.voxel_sizes(image.affine)[:3]
+    try:
+        return require_isotropic_voxel_spacing(spacing)
+    except ValueError as exc:
+        raise ValueError(f"{case_id}: {exc}") from exc
+
 
 def configure_training_devices():
     requested = PIPELINE_ACTION in {'train', 'all'}
@@ -634,6 +657,9 @@ def make_ceaset_sample_from_configuration(
     continuous_auxiliary: bool = False,
 ) -> tuple[dict[str, np.ndarray], np.ndarray, dict[str, Any]]:
     case_id = str(row["case_id"])
+    if (augment_rng is not None and TRAINING_SAFE_RIGID_AUGMENTATION
+            and TRAINING_SAFE_ROTATION_PLANES == 'all'):
+        _validate_case_all_plane_rotation_spacing(case_id)
     echo_times = np.asarray(json.loads(row["echo_times_ms"]), dtype=np.float32)
     echo_labels = list(CFG.echo_labels)
 
@@ -2237,6 +2263,11 @@ def train_ceaset_modality(
         raise RuntimeError("No eligible training chunks found; check the mask and occupancy threshold.")
     if eval_manifest.empty:
         raise RuntimeError("No evaluation chunks found.")
+    if TRAINING_SAFE_RIGID_AUGMENTATION and TRAINING_SAFE_ROTATION_PLANES == 'all':
+        # Fail before constructing a GPU model, not after hours of training.
+        for case_id in sorted(training_manifest['case_id'].astype(str).unique()):
+            _validate_case_all_plane_rotation_spacing(case_id)
+        print("[AUGMENTATION] Confirmed isotropic NIfTI voxel spacing for all training subjects.", flush=True)
 
     sample_row = training_manifest.iloc[0]
     chunk_shape = tuple(

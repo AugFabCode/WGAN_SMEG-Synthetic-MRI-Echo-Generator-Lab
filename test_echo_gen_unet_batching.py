@@ -28,6 +28,23 @@ class UnetBatchingTests(unittest.TestCase):
         self.mask = np.zeros((31, 39, 27), dtype=np.float32)
         self.mask[5:19, 8:24, 4:18] = 1.0
 
+    def test_equal_per_axis_divisions_generate_n_cubed_subcubes(self):
+        for cuts in (0, 1, 2, 3):
+            divisions = cuts + 1
+            cfg = geometry(crop=False, grid=(divisions,) * 3, overlap=0)
+            specs = p.build_training_spatial_specs(self.mask, cfg)
+            self.assertEqual(len(specs), divisions ** 3)
+            covered = np.zeros_like(self.mask, dtype=np.int16)
+            for spec in specs:
+                core = tuple(slice(a, b) for a, b in zip(
+                    spec["core_start"], spec["core_end"]))
+                covered[core] += 1
+            np.testing.assert_array_equal(covered, np.ones_like(covered))
+            # The smallest shared partition count is 2 -> eight sub-cubes.
+            if cuts == 1:
+                self.assertEqual(tuple(cfg.chunk_grid), (2, 2, 2))
+                self.assertEqual(len(specs), 8)
+
     def test_mask_bbox_clamps_and_preserves_half_open_coordinates(self):
         self.assertEqual(
             p.brain_mask_bounding_box(self.mask, margin=2),

@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from echo_gen_augmentation import augment_rigid_3d
+from echo_gen_augmentation import augment_rigid_3d, require_isotropic_voxel_spacing
 
 
 def make_batch(shape=(17, 13, 9)):
@@ -152,6 +152,16 @@ class SignalSafeRigidAugmentationTests(unittest.TestCase):
         invalid = [batch[0], np.zeros((8,8,8,1), dtype=np.float32)]
         with self.assertRaisesRegex(ValueError, 'share'):
             augment_rigid_3d(invalid, np.random.default_rng(1), enabled=True)
+
+
+    def test_isotropic_voxel_spacing_guard_for_all_plane_rotations(self):
+        for good in ((1.0, 1.0, 1.0), (0.8, 0.8, 0.8), (1.0, 1.0, 1.009)):
+            self.assertEqual(len(require_isotropic_voxel_spacing(good)), 3)
+        for bad in ((0.8, 0.8, 2.0), (1.0, 1.0, 1.02), (1.0, -1.0, 1.0),
+                    (1.0, float('nan'), 1.0), (1.0, 1.0)):
+            with self.subTest(voxel_size_mm=bad), self.assertRaises(ValueError):
+                require_isotropic_voxel_spacing(bad)
+
 
 
 if __name__ == "__main__":

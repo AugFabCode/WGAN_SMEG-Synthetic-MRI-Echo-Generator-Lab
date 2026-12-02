@@ -39,7 +39,7 @@ class DataTests(unittest.TestCase):
             np.save(array,np.ones((8,8,8,1),np.float32))
             rows=[]
             for case,split in [('001','training'),('002','eval')]:
-                row={'case_id':case,'split':split,'mask_path':str(array)}
+                row={'case_id':case,'split':split,'training_sample_enabled':True,'mask_path':str(array)}
                 row.update({f'{mod}_{echo}_path':str(array) for mod in ('magnitude','phase') for echo in p.CFG.echo_labels})
                 rows.append(row)
             frame=pd.DataFrame(rows)

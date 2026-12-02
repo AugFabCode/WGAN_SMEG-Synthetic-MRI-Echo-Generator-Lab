@@ -17,6 +17,28 @@ from collections.abc import Sequence
 import numpy as np
 
 
+def require_isotropic_voxel_spacing(
+    voxel_sizes_mm: Sequence[float], *, max_spacing_ratio: float = 1.01
+) -> tuple[float, float, float]:
+    """Fail closed for all-plane 3-D rotations on anisotropic source MRI.
+
+    A voxel-coordinate 90° rotation between unequal physical voxel dimensions
+    changes anatomical lengths; exact value conservation alone is insufficient.
+    A one-percent maximum spacing ratio allows only numerical/header tolerance.
+    """
+    spacing = np.asarray(voxel_sizes_mm, dtype=float)
+    if spacing.shape != (3,) or not np.isfinite(spacing).all() or np.any(spacing <= 0):
+        raise ValueError("MRI source voxel spacing must be three finite positive millimetre values")
+    if float(spacing.max() / spacing.min()) > float(max_spacing_ratio):
+        raise ValueError(
+            "TRAINING_SAFE_ROTATION_PLANES='all' requires isotropic source voxels "
+            "(max/min voxel spacing <= 1.01); "
+            f"actual voxel sizes in mm: {tuple(float(v) for v in spacing)}. "
+            "Choose 'in_plane' for anisotropic MRI."
+        )
+    return tuple(float(x) for x in spacing)
+
+
 def _spatial_support(arrays: Sequence[np.ndarray]) -> np.ndarray:
     """Union of every nonzero value, not only the possibly eroded brain mask."""
     spatial = tuple(int(x) for x in arrays[0].shape[-4:-1])
