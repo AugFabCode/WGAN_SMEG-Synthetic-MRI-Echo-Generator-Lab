@@ -28,13 +28,13 @@ Some keys remain for notebook compatibility rather than providing independent ac
 | `BET_REFERENCE_ECHO` | `"TE3"` | Magnitude echo used for masking |
 | `BET_FRACTION` | `0.20` | BET fractional threshold |
 | `BET_EROSION_RADIUS_MM` | `2.0` | Erosion radius in millimetres |
-| `CHUNK_GRID` | `[5,5,3]` | Chunk counts along spatial axes |
+| `CHUNK_GRID` | `[2,2,2]` | Equal grid divisions on each axis (one symmetric cut per axis = 8 nominal sub-cubes); only symmetric arrays are accepted |
 | `CHUNK_OVERLAP_VOXELS` | `20` | Chunk overlap/padding setting in grid mode |
 | `UNET_BATCHING_MODE` | `"grid_patches"` | Use the existing grid or `"full_volume"` (one 3-D sample per subject) |
-| `UNET_BRAIN_CROP_ENABLED` | `false` | Crop source volume to its existing BET/eroded mask's nonzero bounding box before chunk creation |
+| `UNET_BRAIN_CROP_ENABLED` | `true` | Crop source volume to its existing BET/eroded mask's nonzero bounding box before chunk creation |
 | `UNET_BRAIN_CROP_MARGIN_VOXELS` | `4` | Additional voxels per brain ROI side, clamped to scanner FOV |
 | `UNET_PAD_MULTIPLE` | `8` | Zero-pad spatial dimensions to multiples of 8/16/32; no interpolation |
-| `DROP_LOW_INFORMATION_CHUNKS` | `false` | When enabled, skip almost-empty grid patches only in the training iterator; preserve files and held-out geometry |
+| `DROP_LOW_INFORMATION_CHUNKS` | `true` | When enabled, skip almost-empty grid patches only in the training iterator; preserve files and held-out geometry |
 | `MIN_BRAIN_FRACTION_PER_CHUNK` | `0.03` | Required ratio of brain-mask foreground voxels to all padded patch voxels for training selection (0–1) |
 | `SMALL_DATASET_MODE` | `false` | Opt-in original two-way experiment (80% training / 20% validation / 0% independent test) |
 | `TRAINING_SPLIT_PERCENT` | `70.0` | Percentage of subjects assigned to training (defaults to 80 in small-dataset mode if omitted) |
@@ -47,6 +47,8 @@ Some keys remain for notebook compatibility rather than providing independent ac
 
 Per-case override keys omit the initial `sub-`, for example `001_run-1` or `001_ses-01_run-1`. Use absolute paths in override maps; they are not normalized through the source/cache path resolver. The split workbook stores percentages and seed in a `split_settings` sheet alongside `patient_split`. Matching settings reuse its subject assignments. Changing percentages/seed or migrating a legacy workbook requires an explicit preprocessing rebuild. Percentages must sum to 100; training and evaluation must be positive, while test may be zero. Every nonzero partition needs at least one subject; integer counts approximate the requested percentages deterministically. All sessions/runs from a subject stay together. The retired `TRAIN_EVAL_SPLIT_FRACTION` key must be removed from old configuration JSON. With `SMALL_DATASET_MODE=true`, omit the three percentage keys to use original 80/20/0 defaults; the second partition is **validation** (including best-checkpoint selection and early stopping), not an unbiased final test set. Only two independent subjects are required. Legacy workbooks containing only `patient_split` with matching original 80/20 allocations are reused read-only, including `train/test` aliases (legacy `test` becomes internal `eval`). They are not silently repartitioned; changing the allocation requires explicit rebuild. Existing derived caches may still require `OVERWRITE_DERIVED=true` to refresh signatures. Do not resume checkpoints across split-mode changes. New percentages and workbook fingerprints isolate model run identities from old splits.
 
+**Symmetric chunk-count UI:** The dashboard replaces the old free-form 3D grid text field with **Symmetric cuts per axis**. Entering `c` produces `CHUNK_GRID=[c+1,c+1,c+1]` and `(c+1)^3` nominal spatial cubes. Thus 0 cuts gives 1 full spatial chunk, 1 cut gives 8, 2 cuts gives 27 and 3 cuts gives 64. Each axis uses equal-count partitions (sizes can differ by one voxel when dimensions are not exactly divisible); equal division counts do not guarantee physically cubic chunks in anisotropic MRI. CLI overrides are also checked for equal divisions; asymmetric grids are rejected. The grid control is ignored in full-volume mode. As the defaults now activate mask cropping and 3%-threshold training selection, existing legacy derived caches require `OVERWRITE_DERIVED=true` when switching to this new spatial configuration; original prepared NIfTIs remain reusable.
+
 U-Net spatial sampling is explained for scientific review in [3-D U-Net batching methods](UNET_BATCHING_METHODS.md). The `UNET_BRAIN_CROP_ENABLED` switch is independent of patch/full-volume mode. A full volume is **not** a multi-subject minibatch; `TRAINING_BATCH_SIZE` remains fixed at 1. Both modes reuse the same preprocessing and direct training architecture. Optional chunk NIfTI exports record the correct source scanner-space affine after axis transpose and padding, while NPY/HDF5 reconstruction uses the source-coordinate manifest.
 
 Preprocessing cache reuse is signature-checked. A changed source, cohort, chunk geometry or normalization setup may require a rebuild. Only enable overwrite flags when that rebuild is intended. The high-level preparation function rebuilds derived outputs together when needed; lower-level compatibility flags such as `OVERWRITE_CHUNKS` are not a substitute for `OVERWRITE_DERIVED`.
@@ -57,14 +59,14 @@ The optional **signal-safe rigid training augmentation** is implemented in `echo
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `TRAINING_SAFE_RIGID_AUGMENTATION` | `false` | Opt in to exact right-angle rotations and integer translations |
+| `TRAINING_SAFE_RIGID_AUGMENTATION` | `true` | Opt in to exact right-angle rotations and integer translations |
 | `TRAINING_SAFE_TRANSLATION_VOXELS` | `4` | Maximum randomized anatomical centre displacement (integer voxels) within safe bounds |
 | `TRAINING_SAFE_ROTATION_PROBABILITY` | `0.75` | Chance to request a right-angle orientation (0–1) |
-| `TRAINING_SAFE_ROTATION_PLANES` | `"in_plane"` | `in_plane` is the default; `all` is appropriate only for isotropic voxels |
+| `TRAINING_SAFE_ROTATION_PLANES` | `"in_plane"` | `all` is accepted only for source NIfTIs with isotropic voxel sizes (maximum spacing ratio 1.01), verified by the training engine |
 | `TRAINING_RANDOM_FLIPS` | `true` | Existing train-only spatial flips |
-| `TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH` | `1` | Repeats independently seeded training batch preparation per chunk |
+| `TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH` | `2` | Repeats independently seeded training batch preparation per chunk |
 
-The complete union of nonzero sample tensors must fit the original patch shape after the candidate rigid transform. Non-fitting orientations are rejected. Spatial values are copied without intensity/phase interpolation; magnitude, phase, mask, target and physics baselines remain in register. Validation, held-out test and downstream reconstructed NIfTI volumes are never augmented. Turning on this feature **does not require `OVERWRITE_PREPROCESSING` or `OVERWRITE_DERIVED`**.
+The implementation checks source-mask NIfTI voxel sizes before applying all-plane rotations: a maximum/minimum spacing ratio over 1.01 fails with an explicit error. The dashboard warns that `all` is permitted only with isotropic voxels; `in_plane` is the default for anisotropic MRI. The complete union of nonzero sample tensors must fit the original patch shape after the candidate rigid transform. Non-fitting orientations are rejected. Spatial values are copied without intensity/phase interpolation; magnitude, phase, mask, target and physics baselines remain in register. Validation, held-out test and downstream reconstructed NIfTI volumes are never augmented. Turning on this feature **does not require `OVERWRITE_PREPROCESSING` or `OVERWRITE_DERIVED`**.
 
 ## Cache layout selection
 
