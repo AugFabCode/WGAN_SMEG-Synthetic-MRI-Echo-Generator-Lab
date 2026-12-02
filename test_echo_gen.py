@@ -25,6 +25,28 @@ class ConfigurationTests(unittest.TestCase):
             self.assertNotEqual(p.returncode,0);return p.stderr
         self.assertEqual(p.returncode,0,p.stderr)
         return json.loads(p.stdout[p.stdout.index('{'):])
+    def test_preprocessing_overwrite_dashboard_control_and_json_override(self):
+        html = (HERE / 'echo_gen_dashboard.html').read_text()
+        self.assertIn('id="OVERWRITE_PREPROCESSING"', html)
+        self.assertIn('id="OVERWRITE_DERIVED"', html)
+        self.assertIn("'OVERWRITE_PREPROCESSING','OVERWRITE_DERIVED'", html)
+        self.assertIn("function setOverwritePreprocessing()", html)
+        self.assertIn("Object.assign(c,extra)", html)
+        self.assertIn("if(c.OVERWRITE_PREPROCESSING&&!c.OVERWRITE_DERIVED)", html)
+        base = self.resolve(action='prepare')
+        self.assertIs(base['OVERWRITE_PREPROCESSING'], False)
+        self.assertIs(base['OVERWRITE_DERIVED'], False)
+        full = self.resolve({
+            'OVERWRITE_PREPROCESSING': True,
+            'OVERWRITE_DERIVED': True,
+            'REBUILD_PATIENT_SPLIT': False,
+        }, action='prepare')
+        self.assertIs(full['OVERWRITE_PREPROCESSING'], True)
+        self.assertIs(full['OVERWRITE_DERIVED'], True)
+        self.assertIs(full['REBUILD_PATIENT_SPLIT'], False)
+        for setting in ('OVERWRITE_PREPROCESSING', 'OVERWRITE_DERIVED'):
+            self.resolve({setting: 'true'}, action='prepare', ok=False)
+
     def test_dashboard_symmetric_grid_and_isotropy_controls(self):
         html = (HERE / 'echo_gen_dashboard.html').read_text()
         self.assertIn('id="SYMMETRIC_CUTS_PER_AXIS"', html)
