@@ -23,6 +23,33 @@ class ConfigurationTests(unittest.TestCase):
             self.assertNotEqual(p.returncode,0);return p.stderr
         self.assertEqual(p.returncode,0,p.stderr)
         return json.loads(p.stdout[p.stdout.index('{'):])
+    def test_symmetric_cuts_and_new_defaults(self):
+        default = self.resolve()
+        expected = {
+            'CHUNK_GRID': [2, 2, 2],
+            'UNET_BRAIN_CROP_ENABLED': True,
+            'UNET_BRAIN_CROP_MARGIN_VOXELS': 4,
+            'DROP_LOW_INFORMATION_CHUNKS': True,
+            'MIN_BRAIN_FRACTION_PER_CHUNK': 0.03,
+            'TRAINING_SAFE_RIGID_AUGMENTATION': True,
+            'TRAINING_SAFE_TRANSLATION_VOXELS': 4,
+            'TRAINING_SAFE_ROTATION_PROBABILITY': 0.75,
+            'TRAINING_SAFE_ROTATION_PLANES': 'in_plane',
+            'TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH': 2,
+        }
+        for key, value in expected.items():
+            self.assertEqual(default[key], value, key)
+        # One cut per axis -> (1+1)^3 = 8 spatial sub-cubes.
+        self.assertEqual(default['CHUNK_GRID'][0] ** 3, 8)
+        for divisions in (1, 2, 3, 4):
+            config = self.resolve({'CHUNK_GRID': [divisions]*3})
+            self.assertEqual(config['CHUNK_GRID'], [divisions]*3)
+            self.assertEqual(config['CHUNK_GRID'][0]**3, divisions**3)
+        for bad in ([2,2,3], [3,2,3], [2,1,1], [0,0,0], [2,2], [1,2,3,4]):
+            with self.subTest(grid=bad):
+                message = self.resolve({'CHUNK_GRID': bad}, ok=False)
+                self.assertIn('CHUNK_GRID', message)
+
     def test_partition_config_validation_and_identity(self):
         base=self.resolve()
         self.assertEqual([base[k] for k in ('TRAINING_SPLIT_PERCENT','EVALUATION_SPLIT_PERCENT','TEST_SPLIT_PERCENT')],[70,15,15])
@@ -58,16 +85,16 @@ class ConfigurationTests(unittest.TestCase):
         self.resolve({'TRAINING_PREVIEW_INTERVAL_SECONDS':1.0},ok=False)
     def test_safe_rigid_augmentation_is_opt_in_and_validated(self):
         baseline = self.resolve()
-        self.assertFalse(baseline['TRAINING_SAFE_RIGID_AUGMENTATION'])
+        self.assertTrue(baseline['TRAINING_SAFE_RIGID_AUGMENTATION'])
         self.assertEqual(baseline['TRAINING_SAFE_TRANSLATION_VOXELS'], 4)
         self.assertEqual(baseline['TRAINING_SAFE_ROTATION_PLANES'], 'in_plane')
         changed = self.resolve({
-            'TRAINING_SAFE_RIGID_AUGMENTATION': True,
+            'TRAINING_SAFE_RIGID_AUGMENTATION': False,
             'TRAINING_SAFE_TRANSLATION_VOXELS': 6,
             'TRAINING_SAFE_ROTATION_PROBABILITY': 1.0,
             'TRAINING_SAFE_ROTATION_PLANES': 'all',
         })
-        self.assertTrue(changed['TRAINING_SAFE_RIGID_AUGMENTATION'])
+        self.assertFalse(changed['TRAINING_SAFE_RIGID_AUGMENTATION'])
         self.assertNotEqual(baseline['RUN_NAME'], changed['RUN_NAME'])
         for invalid in (
             {'TRAINING_SAFE_RIGID_AUGMENTATION': 1},
