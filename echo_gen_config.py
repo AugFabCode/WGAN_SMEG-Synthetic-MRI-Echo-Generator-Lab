@@ -239,7 +239,7 @@ TRAIN_EVAL_SPLIT_MANIFEST_XLSX = REFERENCE_ROOT / "filelist_traintestpartitions.
 CREATE_NEW_SPLIT_IF_MANIFEST_MISSING = True
 CREATE_NEW_SPLIT_IF_MANIFEST_MISSING = _setting('CREATE_NEW_SPLIT_IF_MANIFEST_MISSING', CREATE_NEW_SPLIT_IF_MANIFEST_MISSING)
 
-CHUNK_GRID = (2, 2, 2)  # one centered symmetric cut on each 3-D axis
+CHUNK_GRID = (2, 2, 2)  # default: one cut per axis; asymmetric grids are supported
 CHUNK_GRID = _setting('CHUNK_GRID', CHUNK_GRID)
 CHUNK_OVERLAP_VOXELS = 20
 CHUNK_OVERLAP_VOXELS = _setting('CHUNK_OVERLAP_VOXELS', CHUNK_OVERLAP_VOXELS)
@@ -595,10 +595,6 @@ def validate_settings():
     for key in ('MODEL_TE_EMBED_DIM','TRAINING_EPOCHS','TRAINING_SAVE_EVERY_EPOCHS','EARLY_STOPPING_PATIENCE','CONTINUOUS_AUXILIARY_EVERY_N_BATCHES'):
         if type(globals()[key]) is not int or globals()[key] < 1: raise ValueError(f'{key} must be a positive integer')
     if len(CHUNK_GRID)!=3 or any(type(x) is not int or x < 1 for x in CHUNK_GRID): raise ValueError('Invalid chunk grid')
-    # One shared number of cuts per axis: cuts=c -> grid=(c+1,c+1,c+1).
-    # CLI and dashboard must obey the same symmetric spatial subdivision rule.
-    if UNET_BATCHING_MODE == 'grid_patches' and len(set(CHUNK_GRID)) != 1:
-        raise ValueError('CHUNK_GRID must be symmetric: equal divisions on all three axes')
     if CHUNK_OVERLAP_VOXELS < 0: raise ValueError('Chunk overlap must be nonnegative')
     if type(TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH) is not int or TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH < 1:
         raise ValueError('TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH must be a positive integer')

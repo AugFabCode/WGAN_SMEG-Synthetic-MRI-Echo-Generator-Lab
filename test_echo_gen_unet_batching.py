@@ -45,6 +45,19 @@ class UnetBatchingTests(unittest.TestCase):
                 self.assertEqual(tuple(cfg.chunk_grid), (2, 2, 2))
                 self.assertEqual(len(specs), 8)
 
+    def test_asymmetric_grid_covers_3d_source_without_gaps(self):
+        for grid in ((2, 3, 4), (3, 4, 5), (1, 2, 3), (2, 1, 1)):
+            with self.subTest(grid=grid):
+                cfg = geometry(crop=False, grid=grid, overlap=0)
+                specs = p.build_training_spatial_specs(self.mask, cfg)
+                self.assertEqual(len(specs), int(np.prod(grid)))
+                covered = np.zeros_like(self.mask, dtype=np.int16)
+                for spec in specs:
+                    core = tuple(slice(a, b) for a, b in zip(
+                        spec["core_start"], spec["core_end"]))
+                    covered[core] += 1
+                np.testing.assert_array_equal(covered, np.ones_like(covered))
+
     def test_mask_bbox_clamps_and_preserves_half_open_coordinates(self):
         self.assertEqual(
             p.brain_mask_bounding_box(self.mask, margin=2),

@@ -118,12 +118,12 @@ Neither the occupancy threshold nor a high foreground ratio guarantees that a pa
 | `UNET_BRAIN_CROP_MARGIN_VOXELS` | `4` | Extra per-side context before splitting |
 | `DROP_LOW_INFORMATION_CHUNKS` | `true` | Opt-in *training-only* exclusion of almost-empty grid patches |
 | `MIN_BRAIN_FRACTION_PER_CHUNK` | `0.03` | Minimum fraction of foreground mask voxels in the padded patch |
-| `CHUNK_GRID` | `[2,2,2]` | Symmetric divisions only; dashboard exposes cuts per axis (default 1 cut gives 8 nominal sub-cubes) |
+| `CHUNK_GRID` | `[2,2,2]` | Independent X/Y/Z divisions; dashboard defaults to 1 cut per axis for 8 nominal sub-cubes |
 | `CHUNK_OVERLAP_VOXELS` | `20` | Context overlap for grid-based patches |
 | `UNET_PAD_MULTIPLE` | `8` | Zero padding to a model-compatible spatial multiple |
 | `OVERWRITE_DERIVED` | `false` | Rebuild derived chunk/cache manifests when selection changes |
 
-The dashboard's **Symmetric cuts per axis** control maps a cut count `c` to `CHUNK_GRID=[c+1,c+1,c+1]` and `(c+1)^3` sub-cubes. It replaces the former free-text X/Y/Z grid field. CLI validation also rejects unequal division counts. Changes to the grid change derived-data geometry and require rebuilding derived chunks (not the original NIfTIs).\n\nFiltering is inactive in `full_volume` mode (there is only one anatomical sample per case). It is also inactive for `eval` and `test` partitions, regardless of the checkbox. The UI disables inapplicable filtering controls while preserving their configured values.
+The dashboard exposes three independent integer controls (**Cuts along X/Y/Z**), mapping `[cX,cY,cZ]` to `CHUNK_GRID=[cX+1,cY+1,cZ+1]` and `(cX+1)*(cY+1)*(cZ+1)` nominal sub-cubes. For example, 1/1/1 cuts → 8 chunks and 1/2/3 cuts → 24 chunks. Symmetric and asymmetric configurations are accepted by the dashboard and Python config. Every derived core partition is non-overlapping and the cores cover the full source volume; separate optional overlap adds context to patches. Changing the grid changes derived-data geometry and requires rebuilding derived chunks (not the original NIfTIs).
 
 ### Reproducible example
 

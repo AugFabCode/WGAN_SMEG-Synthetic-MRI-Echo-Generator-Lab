@@ -32,7 +32,7 @@ An acquired volume frequently has a large, entirely empty border. Sending empty 
 | Batch dimension | **Fixed at 1** in this codebase | **Fixed at 1** in this codebase |
 | Suitable first experiment | **Yes** (including on the A6000) | Only after confirming GPU memory headroom |
 
-**Symmetric cuts:** One centered cut in H, W and D yields `2 × 2 × 2 = 8` nominal 3-D chunks. Two cuts per axis yield `3 × 3 × 3 = 27`, three yield 64. The dashboard derives `CHUNK_GRID=[cuts+1, cuts+1, cuts+1]` and does not permit different cut counts on individual axes. Near-empty patches can still be skipped by the foreground-aware training selection.\n\n**Important:** Here “batching mode” means *how a 3-D spatial training sample is formed*. The optimizer's minibatch size is **not** being changed. The existing direct-Python pipeline deliberately fixes `TRAINING_BATCH_SIZE=1` because each sample draws a variable number of input echoes (K = 1–4), without introducing dummy echo padding.
+**Freely configurable X/Y/Z cuts:** The dashboard exposes three independent nonnegative cut counts. A setting of 1/1/1 produces `CHUNK_GRID=[2,2,2]` → 8 nominal chunks. A setting of 1/2/3 yields `[2,3,4]` → 24; a setting of 2/3/4 yields `[3,4,5]` → 60. Unequal X/Y/Z counts are allowed, and the total count is the product of the three grid divisions. Near-empty training patches can still be skipped by foreground-aware selection.
 
 ## Why crop to the brain-mask bounding box?
 
@@ -84,7 +84,7 @@ For example, a `256×256×176` source contains about 11.53 million voxels. A hyp
 | `UNET_PAD_MULTIPLE` | `8` | 8 matches current U-Net's 3-stage spatial downsampling; 16/32 add more padding |
 | `DROP_LOW_INFORMATION_CHUNKS` | `true` | Opt-in training-only grid-patch selection; cached data and evaluation/test remain complete |
 | `MIN_BRAIN_FRACTION_PER_CHUNK` | `0.03` | Minimum proportion of foreground brain-mask voxels in a padded chunk (range 0 to 1) |
-| `CHUNK_GRID` | `[2,2,2]` | Equal partitions on all three axes; dashboard exposes a single cut count |
+| `CHUNK_GRID` | `[2,2,2]` | Independent X/Y/Z grid subdivisions; dashboard exposes three free integer cut counts |
 | `CHUNK_OVERLAP_VOXELS` | `20` | Active for grid mode only |
 | `TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH` | `1` | Independent input/target TE configurations sampled per spatial unit per epoch |
 | `TRAINING_BATCH_SIZE` | `1` | Intentionally fixed for existing variable-K direct training |

@@ -47,12 +47,24 @@ class ConfigurationTests(unittest.TestCase):
         for setting in ('OVERWRITE_PREPROCESSING', 'OVERWRITE_DERIVED'):
             self.resolve({setting: 'true'}, action='prepare', ok=False)
 
-    def test_dashboard_symmetric_grid_and_isotropy_controls(self):
+    def test_dashboard_independent_cut_controls_and_isotropy(self):
         html = (HERE / 'echo_gen_dashboard.html').read_text()
-        self.assertIn('id="SYMMETRIC_CUTS_PER_AXIS"', html)
+        for axis in ('X', 'Y', 'Z'):
+            self.assertIn(f'id="CHUNK_CUTS_{axis}"', html)
+            self.assertGreater(
+                html.index(f'id="CHUNK_CUTS_{axis}"'),
+                html.index('<h3>3D U-Net sampling geometry</h3>'),
+            )
+            self.assertNotRegex(
+                html, rf'id="CHUNK_CUTS_{axis}"[^>]*\\smax=',
+            )
         self.assertIn('id="subcube-count"', html)
+        self.assertIn('1/2/3', html)
+        self.assertIn("c.CHUNK_GRID=cuts.map(n=>n+1)", html)
+        self.assertIn('function gridCutCounts()', html)
+        self.assertIn('function updateCutPreview()', html)
+        self.assertNotIn('id="SYMMETRIC_CUTS_PER_AXIS"', html)
         self.assertNotIn('id="CHUNK_GRID"', html)
-        self.assertIn("c.CHUNK_GRID=[cuts+1,cuts+1,cuts+1]", html)
         self.assertIn('all 3 planes', html.lower())
         self.assertIn('isotropic', html.lower())
         self.assertIn('id="TRAINING_SAFE_RIGID_AUGMENTATION"', html)
@@ -64,7 +76,7 @@ class ConfigurationTests(unittest.TestCase):
                     ['node', '--check'], input=js, capture_output=True, text=True)
                 self.assertEqual(checked.returncode, 0, checked.stderr)
 
-    def test_symmetric_cuts_and_new_defaults(self):
+    def test_independent_cut_counts_and_new_defaults(self):
         default = self.resolve()
         expected = {
             'CHUNK_GRID': [2, 2, 2],
@@ -80,13 +92,14 @@ class ConfigurationTests(unittest.TestCase):
         }
         for key, value in expected.items():
             self.assertEqual(default[key], value, key)
-        # One cut per axis -> (1+1)^3 = 8 spatial sub-cubes.
         self.assertEqual(default['CHUNK_GRID'][0] ** 3, 8)
-        for divisions in (1, 2, 3, 4):
-            config = self.resolve({'CHUNK_GRID': [divisions]*3})
-            self.assertEqual(config['CHUNK_GRID'], [divisions]*3)
-            self.assertEqual(config['CHUNK_GRID'][0]**3, divisions**3)
-        for bad in ([2,2,3], [3,2,3], [2,1,1], [0,0,0], [2,2], [1,2,3,4]):
+        for grid in ([1, 1, 1], [2, 2, 2], [2, 3, 4], [3, 4, 5],
+                     [1, 2, 3], [2, 1, 1], [6, 6, 6], [8, 4, 2]):
+            with self.subTest(grid=grid):
+                config = self.resolve({'CHUNK_GRID': grid})
+                self.assertEqual(config['CHUNK_GRID'], grid)
+        for bad in ([0, 0, 0], [2, 2], [1, 2, 3, 4], [1, -2, 3],
+                    [1, 0, 1], [1, 2.5, 3], [1, True, 2]):
             with self.subTest(grid=bad):
                 message = self.resolve({'CHUNK_GRID': bad}, ok=False)
                 self.assertIn('CHUNK_GRID', message)
