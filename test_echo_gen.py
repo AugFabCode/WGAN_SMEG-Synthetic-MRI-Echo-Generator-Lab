@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 import ast
+import re
+import shutil
 
 HERE=Path(__file__).resolve().parent
 
@@ -23,6 +25,23 @@ class ConfigurationTests(unittest.TestCase):
             self.assertNotEqual(p.returncode,0);return p.stderr
         self.assertEqual(p.returncode,0,p.stderr)
         return json.loads(p.stdout[p.stdout.index('{'):])
+    def test_dashboard_symmetric_grid_and_isotropy_controls(self):
+        html = (HERE / 'echo_gen_dashboard.html').read_text()
+        self.assertIn('id="SYMMETRIC_CUTS_PER_AXIS"', html)
+        self.assertIn('id="subcube-count"', html)
+        self.assertNotIn('id="CHUNK_GRID"', html)
+        self.assertIn("c.CHUNK_GRID=[cuts+1,cuts+1,cuts+1]", html)
+        self.assertIn('all 3 planes', html.lower())
+        self.assertIn('isotropic', html.lower())
+        self.assertIn('id="TRAINING_SAFE_RIGID_AUGMENTATION"', html)
+        scripts = re.findall(r'<script(?:\\s[^>]*)?>(.*?)</script>', html, re.DOTALL)
+        self.assertTrue(scripts)
+        if shutil.which('node'):
+            for js in scripts:
+                checked = subprocess.run(
+                    ['node', '--check'], input=js, capture_output=True, text=True)
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+
     def test_symmetric_cuts_and_new_defaults(self):
         default = self.resolve()
         expected = {
