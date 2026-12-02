@@ -51,6 +51,17 @@ class ConfigurationTests(unittest.TestCase):
         html = (HERE / 'echo_gen_dashboard.html').read_text()
         self.assertIn('id="SYMMETRIC_CUTS_PER_AXIS"', html)
         self.assertIn('id="subcube-count"', html)
+        self.assertIn('Custom symmetric cuts per axis (freely selectable integer)', html)
+        self.assertIn('there is no preset limit', html)
+        self.assertIn('5 → 216', html)
+        self.assertGreater(
+            html.index('id="SYMMETRIC_CUTS_PER_AXIS"'),
+            html.index('<h3>3D U-Net sampling geometry</h3>'),
+        )
+        self.assertIn('Number.isSafeInteger((cuts+1)**3)', html)
+        self.assertNotRegex(
+            html, r'id="SYMMETRIC_CUTS_PER_AXIS"[^>]*\\smax=',
+        )
         self.assertNotIn('id="CHUNK_GRID"', html)
         self.assertIn("c.CHUNK_GRID=[cuts+1,cuts+1,cuts+1]", html)
         self.assertIn('all 3 planes', html.lower())
@@ -82,7 +93,7 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(default[key], value, key)
         # One cut per axis -> (1+1)^3 = 8 spatial sub-cubes.
         self.assertEqual(default['CHUNK_GRID'][0] ** 3, 8)
-        for divisions in (1, 2, 3, 4):
+        for divisions in (1, 2, 3, 4, 6, 8):
             config = self.resolve({'CHUNK_GRID': [divisions]*3})
             self.assertEqual(config['CHUNK_GRID'], [divisions]*3)
             self.assertEqual(config['CHUNK_GRID'][0]**3, divisions**3)
