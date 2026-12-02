@@ -51,6 +51,19 @@ Per-case override keys omit the initial `sub-`, for example `001_run-1` or `001_
 
 U-Net spatial sampling is explained for scientific review in [3-D U-Net batching methods](UNET_BATCHING_METHODS.md). The `UNET_BRAIN_CROP_ENABLED` switch is independent of patch/full-volume mode. A full volume is **not** a multi-subject minibatch; `TRAINING_BATCH_SIZE` remains fixed at 1. Both modes reuse the same preprocessing and direct training architecture. Optional chunk NIfTI exports record the correct source scanner-space affine after axis transpose and padding, while NPY/HDF5 reconstruction uses the source-coordinate manifest.
 
+**Dashboard full-rebuild control:** In **01 · Data & preprocessing → Preprocessing rebuild options**, use **Force full preprocessing rebuild (OVERWRITE_PREPROCESSING)** to rerun preparation of the original ABRIM magnitude/phase products, BET/brain masks and prepared NIfTIs. The checkbox defaults to **off**. Checking it automatically checks **Rebuild derived training chunks** because overwriting prepared NIfTIs without refreshing dependent HDF5/NPY caches could leave stale samples. The dashboard rejects `OVERWRITE_PREPROCESSING=true` with `OVERWRITE_DERIVED=false`, including conflicting Advanced JSON overrides. `REBUILD_PATIENT_SPLIT` remains an independent option (off by default); patient partition assignments are not rebuilt as a side effect. Clear both overwrite checkboxes after the full rebuild so later training does not reuse the preprocessing-only override.
+
+**Temporary dashboard Advanced JSON workaround (before updating your local checkout):**
+
+```json
+{
+  "OVERWRITE_PREPROCESSING": true,
+  "OVERWRITE_DERIVED": true
+}
+```
+
+These settings are passed with **Preprocess data**. They override the UI checkbox values until the Advanced JSON text is cleared or reset to `{}`.
+
 Preprocessing cache reuse is signature-checked. A changed source, cohort, chunk geometry or normalization setup may require a rebuild. Only enable overwrite flags when that rebuild is intended. The high-level preparation function rebuilds derived outputs together when needed; lower-level compatibility flags such as `OVERWRITE_CHUNKS` are not a substitute for `OVERWRITE_DERIVED`.
 
 ## Training-batch spatial augmentation
