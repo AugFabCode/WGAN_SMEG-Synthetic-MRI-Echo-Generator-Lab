@@ -97,12 +97,12 @@ flowchart LR
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `TRAINING_SAFE_RIGID_AUGMENTATION` | `false` | Opt-in augmentation, preserving the original experiment unless enabled |
+| `TRAINING_SAFE_RIGID_AUGMENTATION` | `true` | Enabled by default for new training configurations; disable for legacy flip-only experiments |
 | `TRAINING_SAFE_TRANSLATION_VOXELS` | `4` | Maximum randomized centre displacement per spatial axis, subject to whole-signal containment |
 | `TRAINING_SAFE_ROTATION_PROBABILITY` | `0.75` | Probability of attempting a non-identity right-angle orientation, between 0 and 1 |
 | `TRAINING_SAFE_ROTATION_PLANES` | `in_plane` | `in_plane` rotates spatial axes 0 and 1 only; `all` permits every voxel plane |
 | `TRAINING_RANDOM_FLIPS` | `true` | Existing coordinate-aligned random flips, preserved unchanged |
-| `TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH` | `1` | How many independently seeded echo configurations/augmentations to draw from each eligible patch per epoch |
+| `TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH` | `2` | How many independently seeded echo configurations/augmentations to draw from each eligible patch per epoch |
 
 **Recommended research starting point:**
 
@@ -119,6 +119,8 @@ flowchart LR
 These settings can be edited in **Training setup → Signal-safe 3-D batch augmentation**, or through the advanced JSON field. The model still trains on at most four actual input echoes in each sample and retains the existing minibatch size of 1.
 
 ### Why `in_plane` is the default
+
+**Runtime safeguard:** When `TRAINING_SAFE_ROTATION_PLANES="all"` is selected, the training runner reads voxel spacings from each training subject's preprocessed brain-mask NIfTI affine, before building the GPU model. Only positive finite voxel sizes with a maximum/minimum spacing ratio ≤ 1.01 are accepted. Invalid or anisotropic headers produce an explicit case-specific error, and the same check protects direct per-sample calls. The dashboard labels all-plane rotation as **isotropic voxels only**.
 
 The ABRIM acquisition may have unequal voxel spacing along its slice direction. Rotating in an index plane that mixes substantially different voxel spacings would alter physical anatomical scale without interpolation. Therefore, the default is an in-plane rotation of the first two **processing axes**, which are expected to represent the in-plane acquisition dimensions. Validate voxel spacing and array orientation for your dataset. Enable `all` only if source samples are isotropic and rotating across all three axes is scientifically defensible; the code does not automatically verify spacing from the HDF5/NumPy cache. The feature makes an exact operation in **voxel coordinates**, not a scanner/world-space affine rotation.
 
@@ -138,7 +140,7 @@ The augmentation runs only when a training sampler explicitly requests `augment=
 
 ### Memory and performance
 
-This CPU-side implementation builds a support map, searches safe orientations and copies a transformed version of each tensor. It adds memory bandwidth and host preprocessing time relative to flips alone, but not extra model activations or GPU layers. The additional CPU time should be benchmarked with real A6000 runs; no speed-up or clinical benefit is assumed. Disabled-by-default preserves the previous performance.
+This CPU-side implementation builds a support map, searches safe orientations and copies a transformed version of each tensor. It adds memory bandwidth and host preprocessing time relative to flips alone, but not extra model activations or GPU layers. The additional CPU time should be benchmarked with real A6000 runs; no speed-up or clinical benefit is assumed. Turning the setting off restores the previous flip-only behavior; enabling the new default adds CPU-side work.
 
 ### Verification and limitations
 
