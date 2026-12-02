@@ -60,7 +60,7 @@ flowchart TD
 
 ## Why the original four-cube visualization revealed the problem
 
-In some earlier experiments the acquired volume was divided into **four large cubes**. Four large, fixed cubes do not imply four anatomically balanced brain regions: an off-centre brain can be concentrated in only one or two cubes. The current repository's active default is `CHUNK_GRID=[5,5,3]` (75 nominal 3-D positions), not four; the *same positional-bias problem applies to either grid*. The count of retained patches also depends on whether they intersect the mask.
+In some earlier experiments the acquired volume was divided into **four large cubes**. Four large, fixed cubes do not imply four anatomically balanced brain regions: an off-centre brain can be concentrated in only one or two cubes. The previous implementation used `CHUNK_GRID=[5,5,3]` (75 nominal 3-D positions). The new default is the symmetric `CHUNK_GRID=[2,2,2]`, which creates eight nominal sub-cubes from one centered cut per axis; the *same positional-bias problem applies to any regular grid*. The count of retained patches also depends on whether they intersect the mask.
 
 ```mermaid
 flowchart LR
@@ -114,16 +114,16 @@ Neither the occupancy threshold nor a high foreground ratio guarantees that a pa
 | Setting | Default | Effect |
 |---|---|---|
 | `UNET_BATCHING_MODE` | `grid_patches` | Standard grid or full-volume geometry |
-| `UNET_BRAIN_CROP_ENABLED` | `false` | Optional subject-specific brain bounding-box crop |
+| `UNET_BRAIN_CROP_ENABLED` | `true` | Optional subject-specific brain bounding-box crop |
 | `UNET_BRAIN_CROP_MARGIN_VOXELS` | `4` | Extra per-side context before splitting |
-| `DROP_LOW_INFORMATION_CHUNKS` | `false` | Opt-in *training-only* exclusion of almost-empty grid patches |
+| `DROP_LOW_INFORMATION_CHUNKS` | `true` | Opt-in *training-only* exclusion of almost-empty grid patches |
 | `MIN_BRAIN_FRACTION_PER_CHUNK` | `0.03` | Minimum fraction of foreground mask voxels in the padded patch |
-| `CHUNK_GRID` | `[5,5,3]` | Number of deterministic divisions along each spatial axis |
+| `CHUNK_GRID` | `[2,2,2]` | Symmetric divisions only; dashboard exposes cuts per axis (default 1 cut gives 8 nominal sub-cubes) |
 | `CHUNK_OVERLAP_VOXELS` | `20` | Context overlap for grid-based patches |
 | `UNET_PAD_MULTIPLE` | `8` | Zero padding to a model-compatible spatial multiple |
 | `OVERWRITE_DERIVED` | `false` | Rebuild derived chunk/cache manifests when selection changes |
 
-Filtering is inactive in `full_volume` mode (there is only one anatomical sample per case). It is also inactive for `eval` and `test` partitions, regardless of the checkbox. The UI disables inapplicable filtering controls while preserving their configured values.
+The dashboard's **Symmetric cuts per axis** control maps a cut count `c` to `CHUNK_GRID=[c+1,c+1,c+1]` and `(c+1)^3` sub-cubes. It replaces the former free-text X/Y/Z grid field. CLI validation also rejects unequal division counts. Changes to the grid change derived-data geometry and require rebuilding derived chunks (not the original NIfTIs).\n\nFiltering is inactive in `full_volume` mode (there is only one anatomical sample per case). It is also inactive for `eval` and `test` partitions, regardless of the checkbox. The UI disables inapplicable filtering controls while preserving their configured values.
 
 ### Reproducible example
 
