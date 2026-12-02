@@ -14,6 +14,9 @@ The research goal is to investigate whether synthetic late echoes, combined with
 - Configuration-based checkpoint names, fixed-validation best-model selection and optimizer-inclusive resume.
 - Compatibility with the existing project folders and both supported cache layouts.
 - Optional per-subject brain-mask ROI cropping, 3-D grid patches or full-volume sampling, and stride-aligned zero padding; reuse of the current HDF5/NumPy chunk pipelines.
+- Optional **brain-aware training patch selection**: measure foreground-mask occupancy, skip nearly empty grid patches only during training, and retain complete nonempty geometry for evaluation and SWI/QSM assembly; see the [rendered pipeline and scientific rationale](PATCH_SELECTION_PIPELINE.md).
+- Optional **signal-safe 3-D training augmentation**: exact voxel-preserving right-angle rotations and integer translations applied identically to all echoes, the target, physics baselines and brain mask. See the [English illustrated pipeline](SAFE_RIGID_AUGMENTATION.md).
+- **New dashboard defaults:** enable brain bounding-box cropping (4-voxel margin), filter grid patches below 3% mask occupancy for training, make one symmetric cut on each 3-D axis (8 nominal sub-cubes), and enable exact rigid augmentation with 4-voxel translation, 75% in-plane rotation attempts, and two echo samples per chunk per epoch. The **Symmetric cuts per axis** control automatically displays the resulting total sub-cube count (0→1, 1→8, 2→27, 3→64); unequal grid cuts are rejected. The **All 3 planes** option is permitted only with isotropic source voxels and is validated against prepared NIfTI headers.
 
 ## Quick start
 

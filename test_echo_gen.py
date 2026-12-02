@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 import ast
+import re
+import shutil
 
 HERE=Path(__file__).resolve().parent
 
@@ -23,6 +25,50 @@ class ConfigurationTests(unittest.TestCase):
             self.assertNotEqual(p.returncode,0);return p.stderr
         self.assertEqual(p.returncode,0,p.stderr)
         return json.loads(p.stdout[p.stdout.index('{'):])
+    def test_dashboard_symmetric_grid_and_isotropy_controls(self):
+        html = (HERE / 'echo_gen_dashboard.html').read_text()
+        self.assertIn('id="SYMMETRIC_CUTS_PER_AXIS"', html)
+        self.assertIn('id="subcube-count"', html)
+        self.assertNotIn('id="CHUNK_GRID"', html)
+        self.assertIn("c.CHUNK_GRID=[cuts+1,cuts+1,cuts+1]", html)
+        self.assertIn('all 3 planes', html.lower())
+        self.assertIn('isotropic', html.lower())
+        self.assertIn('id="TRAINING_SAFE_RIGID_AUGMENTATION"', html)
+        scripts = re.findall(r'<script(?:\\s[^>]*)?>(.*?)</script>', html, re.DOTALL)
+        self.assertTrue(scripts)
+        if shutil.which('node'):
+            for js in scripts:
+                checked = subprocess.run(
+                    ['node', '--check'], input=js, capture_output=True, text=True)
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_symmetric_cuts_and_new_defaults(self):
+        default = self.resolve()
+        expected = {
+            'CHUNK_GRID': [2, 2, 2],
+            'UNET_BRAIN_CROP_ENABLED': True,
+            'UNET_BRAIN_CROP_MARGIN_VOXELS': 4,
+            'DROP_LOW_INFORMATION_CHUNKS': True,
+            'MIN_BRAIN_FRACTION_PER_CHUNK': 0.03,
+            'TRAINING_SAFE_RIGID_AUGMENTATION': True,
+            'TRAINING_SAFE_TRANSLATION_VOXELS': 4,
+            'TRAINING_SAFE_ROTATION_PROBABILITY': 0.75,
+            'TRAINING_SAFE_ROTATION_PLANES': 'in_plane',
+            'TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH': 2,
+        }
+        for key, value in expected.items():
+            self.assertEqual(default[key], value, key)
+        # One cut per axis -> (1+1)^3 = 8 spatial sub-cubes.
+        self.assertEqual(default['CHUNK_GRID'][0] ** 3, 8)
+        for divisions in (1, 2, 3, 4):
+            config = self.resolve({'CHUNK_GRID': [divisions]*3})
+            self.assertEqual(config['CHUNK_GRID'], [divisions]*3)
+            self.assertEqual(config['CHUNK_GRID'][0]**3, divisions**3)
+        for bad in ([2,2,3], [3,2,3], [2,1,1], [0,0,0], [2,2], [1,2,3,4]):
+            with self.subTest(grid=bad):
+                message = self.resolve({'CHUNK_GRID': bad}, ok=False)
+                self.assertIn('CHUNK_GRID', message)
+
     def test_partition_config_validation_and_identity(self):
         base=self.resolve()
         self.assertEqual([base[k] for k in ('TRAINING_SPLIT_PERCENT','EVALUATION_SPLIT_PERCENT','TEST_SPLIT_PERCENT')],[70,15,15])
@@ -56,6 +102,30 @@ class ConfigurationTests(unittest.TestCase):
         other=self.resolve({'TRAINING_PREVIEW_ENABLED':False,'TRAINING_PREVIEW_INTERVAL_SECONDS':120.0})
         self.assertEqual(first['RUN_NAME'],other['RUN_NAME'])
         self.resolve({'TRAINING_PREVIEW_INTERVAL_SECONDS':1.0},ok=False)
+    def test_safe_rigid_augmentation_is_opt_in_and_validated(self):
+        baseline = self.resolve()
+        self.assertTrue(baseline['TRAINING_SAFE_RIGID_AUGMENTATION'])
+        self.assertEqual(baseline['TRAINING_SAFE_TRANSLATION_VOXELS'], 4)
+        self.assertEqual(baseline['TRAINING_SAFE_ROTATION_PLANES'], 'in_plane')
+        changed = self.resolve({
+            'TRAINING_SAFE_RIGID_AUGMENTATION': False,
+            'TRAINING_SAFE_TRANSLATION_VOXELS': 6,
+            'TRAINING_SAFE_ROTATION_PROBABILITY': 1.0,
+            'TRAINING_SAFE_ROTATION_PLANES': 'all',
+        })
+        self.assertFalse(changed['TRAINING_SAFE_RIGID_AUGMENTATION'])
+        self.assertNotEqual(baseline['RUN_NAME'], changed['RUN_NAME'])
+        for invalid in (
+            {'TRAINING_SAFE_RIGID_AUGMENTATION': 1},
+            {'TRAINING_SAFE_TRANSLATION_VOXELS': -1},
+            {'TRAINING_SAFE_TRANSLATION_VOXELS': 2.5},
+            {'TRAINING_SAFE_ROTATION_PROBABILITY': -0.01},
+            {'TRAINING_SAFE_ROTATION_PROBABILITY': 1.01},
+            {'TRAINING_SAFE_ROTATION_PLANES': 'oblique'},
+        ):
+            with self.subTest(invalid=invalid):
+                self.resolve(invalid, ok=False)
+
     def test_repository_and_notebook_cache_layout(self):
         for folder in ['09_chunks_553','10_training_cache_npy']:(self.root/'preprocess'/folder).mkdir(parents=True)
         r=self.resolve();self.assertTrue(r['CEASET_CHUNK_ROOT'].endswith('09_chunks_553'))

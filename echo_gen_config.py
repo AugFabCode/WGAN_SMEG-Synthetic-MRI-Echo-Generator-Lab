@@ -239,16 +239,18 @@ TRAIN_EVAL_SPLIT_MANIFEST_XLSX = REFERENCE_ROOT / "filelist_traintestpartitions.
 CREATE_NEW_SPLIT_IF_MANIFEST_MISSING = True
 CREATE_NEW_SPLIT_IF_MANIFEST_MISSING = _setting('CREATE_NEW_SPLIT_IF_MANIFEST_MISSING', CREATE_NEW_SPLIT_IF_MANIFEST_MISSING)
 
-CHUNK_GRID = (5, 5, 3)
+CHUNK_GRID = (2, 2, 2)  # one centered symmetric cut on each 3-D axis
 CHUNK_GRID = _setting('CHUNK_GRID', CHUNK_GRID)
 CHUNK_OVERLAP_VOXELS = 20
 CHUNK_OVERLAP_VOXELS = _setting('CHUNK_OVERLAP_VOXELS', CHUNK_OVERLAP_VOXELS)
 # Source-volume crop is calculated once per subject from the existing BET mask.
 # The downstream patch/full-volume geometry is shared by HDF5 and fast NumPy caches.
 UNET_BATCHING_MODE = _setting('UNET_BATCHING_MODE', 'grid_patches')  # grid_patches | full_volume
-UNET_BRAIN_CROP_ENABLED = _setting('UNET_BRAIN_CROP_ENABLED', False)
+UNET_BRAIN_CROP_ENABLED = _setting('UNET_BRAIN_CROP_ENABLED', True)
 UNET_BRAIN_CROP_MARGIN_VOXELS = _setting('UNET_BRAIN_CROP_MARGIN_VOXELS', 4)
 UNET_PAD_MULTIPLE = _setting('UNET_PAD_MULTIPLE', 8)  # network stride 8, or 16/32
+DROP_LOW_INFORMATION_CHUNKS = _setting('DROP_LOW_INFORMATION_CHUNKS', True)
+MIN_BRAIN_FRACTION_PER_CHUNK = _setting('MIN_BRAIN_FRACTION_PER_CHUNK', 0.03)
 WRITE_CHUNK_NIFTI = False
 WRITE_CHUNK_NIFTI = _setting('WRITE_CHUNK_NIFTI', WRITE_CHUNK_NIFTI)
 WRITE_CHUNK_HDF5 = True
@@ -293,7 +295,7 @@ TRAINING_BATCH_SIZE = 1
 TRAINING_BATCH_SIZE = _setting('TRAINING_BATCH_SIZE', TRAINING_BATCH_SIZE)
 TRAINING_EVAL_BATCH_SIZE = 1
 TRAINING_EVAL_BATCH_SIZE = _setting('TRAINING_EVAL_BATCH_SIZE', TRAINING_EVAL_BATCH_SIZE)
-TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH = 1
+TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH = 2
 TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH = _setting('TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH', TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH)
 TRAINING_RANDOM_CHUNK_SAMPLE = None
 TRAINING_RANDOM_CHUNK_SAMPLE = _setting('TRAINING_RANDOM_CHUNK_SAMPLE', TRAINING_RANDOM_CHUNK_SAMPLE)
@@ -511,6 +513,12 @@ TRAINING_RESUME = _setting('TRAINING_RESUME', TRAINING_RESUME)
 # quantitative inter-echo intensity/phase evolution is the learning target.
 TRAINING_RANDOM_FLIPS = True
 TRAINING_RANDOM_FLIPS = _setting('TRAINING_RANDOM_FLIPS', TRAINING_RANDOM_FLIPS)
+# Opt-in lossless right-angle rotations and integer-voxel translations at batch
+# preparation time. Never resample wrapped MRI phase or alter canonical caches.
+TRAINING_SAFE_RIGID_AUGMENTATION = _setting('TRAINING_SAFE_RIGID_AUGMENTATION', True)
+TRAINING_SAFE_TRANSLATION_VOXELS = _setting('TRAINING_SAFE_TRANSLATION_VOXELS', 4)
+TRAINING_SAFE_ROTATION_PROBABILITY = _setting('TRAINING_SAFE_ROTATION_PROBABILITY', 0.75)
+TRAINING_SAFE_ROTATION_PLANES = _setting('TRAINING_SAFE_ROTATION_PLANES', 'in_plane')  # in_plane | all
 
 # WGAN-GP and generator-loss weights. These are starting values, not claimed optima.
 TRAINING_HYPERPARAMETERS = {
@@ -587,15 +595,27 @@ def validate_settings():
     for key in ('MODEL_TE_EMBED_DIM','TRAINING_EPOCHS','TRAINING_SAVE_EVERY_EPOCHS','EARLY_STOPPING_PATIENCE','CONTINUOUS_AUXILIARY_EVERY_N_BATCHES'):
         if type(globals()[key]) is not int or globals()[key] < 1: raise ValueError(f'{key} must be a positive integer')
     if len(CHUNK_GRID)!=3 or any(type(x) is not int or x < 1 for x in CHUNK_GRID): raise ValueError('Invalid chunk grid')
+    # One shared number of cuts per axis: cuts=c -> grid=(c+1,c+1,c+1).
+    # CLI and dashboard must obey the same symmetric spatial subdivision rule.
+    if UNET_BATCHING_MODE == 'grid_patches' and len(set(CHUNK_GRID)) != 1:
+        raise ValueError('CHUNK_GRID must be symmetric: equal divisions on all three axes')
     if CHUNK_OVERLAP_VOXELS < 0: raise ValueError('Chunk overlap must be nonnegative')
     if type(TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH) is not int or TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH < 1:
         raise ValueError('TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH must be a positive integer')
+    if type(TRAINING_SAFE_TRANSLATION_VOXELS) is not int or TRAINING_SAFE_TRANSLATION_VOXELS < 0:
+        raise ValueError('TRAINING_SAFE_TRANSLATION_VOXELS must be a nonnegative integer')
+    if not 0 <= TRAINING_SAFE_ROTATION_PROBABILITY <= 1:
+        raise ValueError('TRAINING_SAFE_ROTATION_PROBABILITY must lie between 0 and 1')
+    if TRAINING_SAFE_ROTATION_PLANES not in ('in_plane', 'all'):
+        raise ValueError('TRAINING_SAFE_ROTATION_PLANES must be in_plane or all')
     if UNET_BATCHING_MODE not in ('grid_patches', 'full_volume'):
         raise ValueError('UNET_BATCHING_MODE must be grid_patches or full_volume')
     if type(UNET_BRAIN_CROP_MARGIN_VOXELS) is not int or UNET_BRAIN_CROP_MARGIN_VOXELS < 0:
         raise ValueError('UNET_BRAIN_CROP_MARGIN_VOXELS must be a nonnegative integer')
     if type(UNET_PAD_MULTIPLE) is not int or UNET_PAD_MULTIPLE not in (8, 16, 32):
         raise ValueError('UNET_PAD_MULTIPLE must be 8, 16, or 32')
+    if not 0.0 <= MIN_BRAIN_FRACTION_PER_CHUNK <= 1.0:
+        raise ValueError('MIN_BRAIN_FRACTION_PER_CHUNK must be between 0 and 1')
     if not 0 < BET_FRACTION < 1: raise ValueError('Invalid BET or split fraction')
     if not 1 <= MIN_INPUT_ECHOES <= MAX_INPUT_ECHOES <= 8: raise ValueError('Invalid echo count range')
     if MODEL_L2 < 0 or not 0 <= MODEL_LEAKY_RELU <= 1: raise ValueError('Invalid model regularization/slope')

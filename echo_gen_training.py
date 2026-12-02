@@ -1,12 +1,36 @@
 """Original CEASET architecture, sampling, WGAN-GP loss and training loop."""
 from echo_gen_preprocessing import *
 from echo_gen_preview import PreviewWriter, axial_chunk_axis
+from echo_gen_augmentation import augment_rigid_3d, require_isotropic_voxel_spacing
+from echo_gen_preprocessing import _eroded_mask_path
+from functools import lru_cache
+import nibabel as nib
 import tensorflow as tf
 from tensorflow import keras
 from tensorflow.keras import layers, regularizers
 
 
 from echo_gen_control import check_training_stop
+
+@lru_cache(maxsize=512)
+def _validate_case_all_plane_rotation_spacing(case_id: str) -> tuple[float, float, float]:
+    """Read the actual prepared mask's NIfTI affine once per subject.
+
+    Cache keys do not expose trustworthy physical voxel spacing, so never
+    assume isotropy based on H/W/D patch array dimensions alone.
+    """
+    mask_path = _eroded_mask_path(str(case_id), CFG)
+    if not mask_path.is_file():
+        raise FileNotFoundError(
+            f"{case_id}: cannot verify isotropic voxels without prepared mask {mask_path}"
+        )
+    image = nib.load(str(mask_path))
+    spacing = nib.affines.voxel_sizes(image.affine)[:3]
+    try:
+        return require_isotropic_voxel_spacing(spacing)
+    except ValueError as exc:
+        raise ValueError(f"{case_id}: {exc}") from exc
+
 
 def configure_training_devices():
     requested = PIPELINE_ACTION in {'train', 'all'}
@@ -593,22 +617,33 @@ def sample_echo_configuration(
 def _augment_spatial_np(
     arrays: Sequence[np.ndarray],
     rng: np.random.Generator,
-) -> list[np.ndarray]:
-    outputs = [np.asarray(x) for x in arrays]
-    if not TRAINING_RANDOM_FLIPS:
-        return outputs
+    *,
+    return_metadata: bool = False,
+) -> list[np.ndarray] | tuple[list[np.ndarray], dict]:
+    """One synchronized geometry for all acquired echoes, targets and masks.
 
-    flips = [bool(rng.integers(0, 2)) for _ in range(3)]
+    Flips retain their earlier semantics. Additional rigid transforms operate
+    on these already-prepared samples and are disabled unless opted in.
+    """
+    outputs = [np.asarray(x) for x in arrays]
+    flips = [bool(rng.integers(0, 2)) for _ in range(3)] if TRAINING_RANDOM_FLIPS else [False] * 3
     result = []
     for arr in outputs:
         y = arr
-        # echo_images = [K,H,W,D,C], target/baseline/mask = [H,W,D,C]
         offset = 1 if arr.ndim == 5 else 0
         for spatial_axis, do_flip in enumerate(flips):
             if do_flip:
                 y = np.flip(y, axis=offset + spatial_axis)
         result.append(np.ascontiguousarray(y))
-    return result
+    result, rigid_meta = augment_rigid_3d(
+        result, rng,
+        enabled=TRAINING_SAFE_RIGID_AUGMENTATION,
+        max_translation_voxels=TRAINING_SAFE_TRANSLATION_VOXELS,
+        rotation_probability=TRAINING_SAFE_ROTATION_PROBABILITY,
+        rotation_planes=TRAINING_SAFE_ROTATION_PLANES,
+    )
+    rigid_meta['flipped_axes'] = [i for i, flag in enumerate(flips) if flag]
+    return (result, rigid_meta) if return_metadata else result
 
 
 def make_ceaset_sample_from_configuration(
@@ -622,6 +657,9 @@ def make_ceaset_sample_from_configuration(
     continuous_auxiliary: bool = False,
 ) -> tuple[dict[str, np.ndarray], np.ndarray, dict[str, Any]]:
     case_id = str(row["case_id"])
+    if (augment_rng is not None and TRAINING_SAFE_RIGID_AUGMENTATION
+            and TRAINING_SAFE_ROTATION_PLANES == 'all'):
+        _validate_case_all_plane_rotation_spacing(case_id)
     echo_times = np.asarray(json.loads(row["echo_times_ms"]), dtype=np.float32)
     echo_labels = list(CFG.echo_labels)
 
@@ -740,11 +778,13 @@ def make_ceaset_sample_from_configuration(
             reliability_images=phase_reliability_arr,
         )
 
+    spatial_augmentation = None
     if augment_rng is not None:
         arrays = [echo_images, target, baseline, mask]
         if aux_baseline is not None:
             arrays.append(aux_baseline)
-        augmented = _augment_spatial_np(arrays, augment_rng)
+        augmented, spatial_augmentation = _augment_spatial_np(
+            arrays, augment_rng, return_metadata=True)
         echo_images, target, baseline, mask = augmented[:4]
         if aux_baseline is not None:
             aux_baseline = augmented[4]
@@ -776,6 +816,8 @@ def make_ceaset_sample_from_configuration(
         "regime": regime,
         "scale": float(scale),
     }
+    if spatial_augmentation is not None:
+        meta["spatial_augmentation"] = spatial_augmentation
     return inputs, target, meta
 
 
@@ -858,9 +900,7 @@ def make_ceaset_dataset(
             "batch_size > 1 requires TRAINING_DYNAMIC_ECHO_AXIS=False."
         )
 
-    subset = manifest[
-        manifest["split"].astype(str) == str(split)
-    ].reset_index(drop=True)
+    subset = select_ceaset_split_rows(manifest, split)
 
     if subset.empty:
         raise RuntimeError(f"No chunks for split={split}")
@@ -1033,7 +1073,7 @@ def expected_dataset_batches(
     random_chunk_sample: int | None = None,
     batch_size: int = TRAINING_BATCH_SIZE,
 ) -> int:
-    n = int((manifest["split"].astype(str) == str(split)).sum())
+    n = len(select_ceaset_split_rows(manifest, split))
     if random_chunk_sample is not None:
         n = min(n, int(random_chunk_sample))
     samples = n * int(TRAINING_SAMPLES_PER_CHUNK_PER_EPOCH)
@@ -1082,9 +1122,7 @@ def iter_ceaset_samples_direct(
             "Direct CEASET iterator expects TRAINING_DYNAMIC_ECHO_AXIS=True."
         )
 
-    subset = manifest[
-        manifest["split"].astype(str) == str(split)
-    ].reset_index(drop=True)
+    subset = select_ceaset_split_rows(manifest, split)
 
     if subset.empty:
         raise RuntimeError(f"No chunks for split={split}")
@@ -1181,9 +1219,7 @@ def expected_direct_samples(
     *,
     random_chunk_sample: int | None = None,
 ) -> int:
-    n = int(
-        (manifest["split"].astype(str) == str(split)).sum()
-    )
+    n = len(select_ceaset_split_rows(manifest, split))
     if random_chunk_sample is not None:
         n = min(n, int(random_chunk_sample))
 
@@ -2220,17 +2256,18 @@ def train_ceaset_modality(
     stats = pd.read_csv(CEASET_STATS_CSV)
     print(f"[INIT] {modality}: AFTER stats load rows={len(stats)}", flush=True)
 
-    training_manifest = manifest[
-        manifest["split"].astype(str) == "training"
-    ].reset_index(drop=True)
-    eval_manifest = manifest[
-        manifest["split"].astype(str) == "eval"
-    ].reset_index(drop=True)
+    training_manifest = select_ceaset_split_rows(manifest, "training")
+    eval_manifest = select_ceaset_split_rows(manifest, "eval")
 
     if training_manifest.empty:
-        raise RuntimeError("No training chunks found.")
+        raise RuntimeError("No eligible training chunks found; check the mask and occupancy threshold.")
     if eval_manifest.empty:
         raise RuntimeError("No evaluation chunks found.")
+    if TRAINING_SAFE_RIGID_AUGMENTATION and TRAINING_SAFE_ROTATION_PLANES == 'all':
+        # Fail before constructing a GPU model, not after hours of training.
+        for case_id in sorted(training_manifest['case_id'].astype(str).unique()):
+            _validate_case_all_plane_rotation_spacing(case_id)
+        print("[AUGMENTATION] Confirmed isotropic NIfTI voxel spacing for all training subjects.", flush=True)
 
     sample_row = training_manifest.iloc[0]
     chunk_shape = tuple(
