@@ -140,17 +140,30 @@ def serve(project, port):
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
+            # Keep control-plane pages and per-process CSRF tokens out of caches/frames.
+            self.send_header('X-Frame-Options', 'DENY')
+            self.send_header('Referrer-Policy', 'no-referrer')
             self.end_headers()
             self.wfile.write(body)
         def trusted(self):
             return self.headers.get('Host') in {f'127.0.0.1:{port}', f'localhost:{port}'}
         def do_GET(self):
-            if not self.trusted(): return self.reply(403, {'error':'Invalid host'})
+            if not self.trusted():
+                return self.reply(403, {
+                    'error': 'Invalid dashboard Host header. Use the localhost address and port served by this process.',
+                    'code': 'invalid_host',
+                })
             path = urlparse(self.path).path
             if path == '/':
                 page = (HERE/'echo_gen_dashboard.html').read_text().replace('__TOKEN__',token)
                 return self.reply(200,page,'text/html')
             if path == '/api/defaults': return self.reply(200,json.loads((HERE/'echo_gen_defaults.json').read_text()))
+            # The dashboard is local-only and guarded by the same strict Host check
+            # as the HTML. Same-origin JS can refresh the in-memory CSRF token after
+            # server restart without reloading (and losing unsaved form settings).
+            # Cross-origin scripts cannot read this JSON; no CORS is enabled.
+            if path == '/api/session':
+                return self.reply(200, {'token': token})
             if path == '/api/status':
                 include_log = parse_qs(urlparse(self.path).query).get('include_log', ['0'])[0] == '1'
                 return self.reply(200,jobs.status(include_log=include_log))
@@ -162,7 +175,10 @@ def serve(project, port):
             self.reply(404, {'error':'Not found'})
         def do_POST(self):
             if self.path == '/api/preview':
-                if not self.trusted(): return self.reply(403,{'error':'Invalid host'})
+                if not self.trusted(): return self.reply(403, {
+                    'error': 'Invalid dashboard Host header.',
+                    'code': 'invalid_host',
+                })
                 try:
                     size = int(self.headers.get('Content-Length','0'))
                     if not 0 < size < 12_000_000: raise ValueError('Invalid preview size')
@@ -172,7 +188,17 @@ def serve(project, port):
                     return self.reply(200,{'ok':True})
                 except PermissionError as exc: return self.reply(403,{'error':str(exc)})
                 except (ValueError, OSError) as exc: return self.reply(400,{'error':str(exc)})
-            if not self.trusted() or self.headers.get('X-Echo-Token') != token: return self.reply(403,{'error':'Invalid request token'})
+            if not self.trusted():
+                return self.reply(403, {
+                    'error': 'Invalid dashboard Host header. Use the configured localhost tunnel.',
+                    'code': 'invalid_host',
+                })
+            submitted_token = self.headers.get('X-Echo-Token', '')
+            if not submitted_token or not secrets.compare_digest(submitted_token, token):
+                return self.reply(403, {
+                    'error': 'Dashboard session token expired or invalid. Reconnect using /api/session.',
+                    'code': 'session_expired',
+                })
             if self.path == '/api/stop':
                 try:
                     jobs.stop()

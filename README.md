@@ -10,7 +10,7 @@ The research goal is to investigate whether synthetic late echoes, combined with
 
 - Independent preprocessing and training commands, extracted from the source notebook.
 - ABRIM discovery, filtered-phase handling, TE3 masks, physical-value normalization statistics, subject-level splits, chunks and a fast NumPy cache.
-- A local dashboard with dataset paths, model parameters, training hyperparameters, a WGAN-GP diagram, epoch curves, low-overhead training MRI previews an event feed and optional process logs.
+- A local dashboard with dataset paths, model parameters, training hyperparameters, a WGAN-GP diagram, epoch curves, low-overhead training MRI previews an event feed and optional process logs. If the dashboard server restarts while the browser is open, the first affected Start/Stop request automatically renews the short-lived local request token and retries only the rejected action once, without reloading or discarding form values; invalid Host headers and network errors are not retried.
 - Configuration-based checkpoint names, fixed-validation best-model selection and optimizer-inclusive resume.
 - Compatibility with the existing project folders and both supported cache layouts.
 - Optional per-subject brain-mask ROI cropping, 3-D grid patches or full-volume sampling, and stride-aligned zero padding; reuse of the current HDF5/NumPy chunk pipelines.
