@@ -29,9 +29,12 @@ jobs:
         run: |
           python -m unittest -v \
             test_echo_gen.py \
+            test_echo_gen_dashboard_session.py \
             test_echo_gen_data.py \
             test_echo_gen_preview.py \
             test_echo_gen_partition.py \
             test_echo_gen_events.py \
             test_echo_gen_unet_batching.py \
             test_echo_gen_augmentation.py
+      - name: Test browser session reconnect and safe one-time retry
+        run: node test_echo_gen_dashboard_session.js
