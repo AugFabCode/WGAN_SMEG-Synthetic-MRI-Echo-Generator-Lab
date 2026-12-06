@@ -2,11 +2,11 @@
 
 Repository: https://github.com/AugFabCode/WGAN_SMEG-Synthetic-MRI-Echo-Generator-Lab
 
-**Implementation status:** This PR provides the deterministic scenario definitions, a pure-Python metric reporting/ranking scaffold, and unit tests. **Model inference and image-similarity metric extraction are not yet implemented.** The online training loop, fixed_v2 MAE-based best-checkpoint selection, resume handling, and early stopping are deliberately unchanged.
+**Implementation status (PR #14 baseline, extended design below):** This PR provides the deterministic scenario definitions, a pure-Python metric reporting/ranking scaffold, and unit tests. **Model inference and image-similarity metric extraction are not yet implemented.** The online training loop, fixed_v2 MAE-based best-checkpoint selection, resume handling, and early stopping are deliberately unchanged.
 
 ## 3a — Fixed extrapolation scenarios
 
-Each enabled scenario is to be evaluated over **every** validation sample from the existing independent subject-level partition (manifest split = eval). No randomly selected echo configurations or validation subset caps are permitted for this benchmark.
+Each enabled scenario is to be evaluated over **every** sample in the existing subject-level evaluation partition (manifest split = eval). All seven scenarios are the default; no randomized echo configurations or subset caps are permitted. Training and test partitions are excluded from this benchmark.
 
 | Scenario ID | Model input | Ground-truth output | Difficulty group |
 |---|---|---|---|
@@ -26,13 +26,42 @@ The reporting CLI supports all seven (default), medium, hard, or an explicit com
 
 Use the established model interfaces and the preprocessed fast NumPy/HDF5 cache:
 
-1. Load the active manifest with load_active_ceaset_manifest(modality=...), filtering strictly split = eval. Validate the subject-level split and artifacts before inference; **do not** cap validation samples through EVAL_MAX_CHUNKS.
+1. Load the active manifest with load_active_ceaset_manifest(modality=...), filtering strictly to split = eval. Validate the subject-level split and artifacts before inference; **do not** cap samples through EVAL_MAX_CHUNKS or training sampling settings.
 2. For each scan/chunk and selected scenario, resolve zero-based echo indices from TE labels. Call make_ceaset_sample_from_configuration with those input indices, the physically acquired target echo, augment_rng=None and continuous_auxiliary=False. Never supply target echo values to input normalization or physics baseline.
 3. Inference runs with generator(inputs, training=False), using the checkpoint's matching saved configuration and model architecture. Run magnitude and phase separately, with no optimizer update.
 4. Calculate and save per-chunk metrics with checkpoint identity, modality, subject/case, chunk, scenario, input and target TEs, mask method, scale method and software versions.
 5. Produce per-scan, per-scenario, and checkpoint-comparison reports; retain individual metrics alongside the weighted score. Do not write MRI preview images by default.
 
 **Important leakage limitation:** The existing brain mask comes from the acquired TE3 magnitude. In the TE1-only scenario, that means the mask uses data from an echo outside the declared input set. The current benchmark must therefore be labeled a **retrospective reference-mask evaluation**, not proof of fully prospective TE1-only acquisition-time savings. A later input-only brain-mask protocol and phase preprocessing dependency audit are needed for a true shorter-acquisition experiment.
+
+
+## 3a extension — Validation-only Top-N checkpoint benchmark and dashboard
+
+Evaluate exactly the seven fixed TE scenarios above, exclusively on the complete existing evaluation/validation partition (manifest split = eval). No tranche inference on training or test, no eighth tranche, no empirical training histogram or frequency-weighted sampling. The randomized training sampler and its configuration remain unchanged. The independent test partition is outside the scope of this benchmark and remains reserved for a separate final assessment.
+
+### Checkpoint selection by recorded training loss
+
+Default TOP_N_CHECKPOINTS = 10, configurable as a positive integer in the dashboard. Select magnitude and phase independently within a compatible training run. Use the existing epoch history field g_total (mean total generator training loss across completed training batches in the epoch, computed by the current train_ceaset_modality loop). Rank eligible saved generator checkpoints by ascending finite g_total, not by critic loss, validation MAE, reconstruction loss alone, or a separately computed training-partition image-quality score. No additional inference or metric calculation on the training partition is required. Match each loss row to an immutable saved generator checkpoint of the same run, modality and completed epoch, with matching configuration and checkpoint identity; do not associate a best/latest alias with the wrong epoch. Exclude missing weights, incomplete epochs, non-finite losses and duplicate checkpoint digests, reporting exclusions. Compare losses only within the same loss definition, weights, data and training configuration; changing adversarial/physics loss scales or sampling policy can make values incomparable. Break ties deterministically by earlier epoch then digest. If fewer than N eligible checkpoints exist, evaluate the available count and display the shortfall. Freeze the shortlist before inference. Lower g_total is a screening heuristic, not evidence of superior image quality; adversarial loss depends on the evolving critic.
+
+Audit actual saved checkpoint availability and history. The current training loop writes epoch checkpoints at TRAINING_SAVE_EVERY_EPOCHS and separately maintains a best_fixed_eval alias. For future training, retain immutable generator checkpoints at a configurable cadence (proposed every epoch), with storage warnings; do not overwrite or silently remove shortlisted checkpoints. Existing unavailable historical weights cannot be recovered from loss logs. Do not change the existing online fixed_v2 MAE-based best-checkpoint tracking, resume behavior or early stopping; the new training-loss selection is an independent post-training evaluation workflow.
+
+### Full evaluation partition coverage and scores
+
+For every shortlisted checkpoint and modality, evaluate each selected fixed scenario on every sample/chunk of split = eval, with all seven selected by default. Never use EVAL_MAX_CHUNKS, training sample caps, augmentation, randomized echo selection or held-out test data. Validate expected case/chunk IDs against the authoritative subject-level manifest; fail closed on missing or duplicate rows, invalid metrics, incompatible checkpoints or empty validation partition. Use actual acquired TE values, original unaugmented cache, matching saved model configuration and identical deterministic inference settings across checkpoints.
+
+Report the seven raw metrics and calibrated composite Q(tranche, modality, checkpoint) per cell, preserving LPIPS 25%, SSIM 20%, MS-SSIM 20%, NCC 15%, PSNR 10%, MAE 5%, RMSE 5%, and one frozen calibration per modality. Calibration can be supplied from training/external reference as in PR #14, but the tranche benchmark itself must never execute training-partition inference. Aggregate chunks within cases, then cases within a tranche using equal case weights; preserve the scoring order specified below. Report counts, coverage, dispersion and per-case results. If a patient has multiple cases, label case-balanced results and separately support patient-balanced aggregation. Do not pool overlapping patch voxels as independent observations. Overall evaluation score is the equal mean of all seven complete tranche scores. Subset reports are diagnostic and cannot be ranked as full seven-tranche results. Rank by descending evaluation score independently of the initial ascending training-loss ranking. Preserve both ranks, raw loss, checkpoint digest, run/epoch, manifest fingerprint, protocol/calibration identifiers and expected/actual coverage. With N=10 and two modalities, the full matrix contains 140 tranche composite scores and 980 aggregated individual metric values, plus up to 20 overall validation scores. Do not compute a training/test tranche score or generalization gap from incomparable loss and similarity measures.
+
+### Independent dashboard evaluation
+
+Add a dedicated Evaluation panel and separate read-only evaluation job. Default Checkpoint Selection Mode = Top-N by Training Loss (g_total); Number of Model Checkpoints = 10, user-adjustable positive integer. Include compatible run selection, optional manual checkpoint selection for diagnostics, modality selection, seven tranche checkboxes with Select all, frozen calibration selector, and fixed read-only partition label Evaluation (100% coverage). Remove training/test partition checkboxes from this benchmark. Show available and eligible checkpoint counts, exclusions, requested/effective N, checkpoint epochs and recorded training losses, frozen shortlist, and validation score ranking. Provide Start evaluation and Stop evaluation, status/progress by checkpoint/modality/tranche, completed/expected sample count, elapsed time, errors, and a results matrix with seven raw metrics and composite per cell; provide separate magnitude/phase views, full seven-tranche mean and CSV/JSON downloads. Persist shortlist and completed scalar results under evaluation/ with unique job identity and atomic completion metadata; interrupted cells are incomplete. Do not export MRI previews by default.
+
+Use a separate subprocess and existing exclusive project job lock to avoid concurrent training/preprocessing/evaluation GPU or cache conflicts. No optimizer updates, critic training, checkpoint rewriting or data rebuild. Reuse prepared data and fixed-configuration sample builder with augmentation disabled. Support safe cancellation between samples and release lock on exit; reports survive dashboard reload. Backend must reject training/test split requests rather than relying on UI controls. Retain the current training UI and normal training behavior.
+
+### Implementation and acceptance
+
+Extend the existing eval-only reporting scaffold from PR #14 without broadening permitted partitions. Implement deterministic generator inference and all seven image metrics using the scientific definitions below. Test default and custom Top-N, ascending g_total selection, ties, missing/non-finite loss, absent or duplicate weights, incompatible loss settings, stable shortlist, independent modalities, full validation manifest coverage, rejection of training/test rows and requests, no augmentation or optimizer updates, frozen calibration, cancellation and dashboard job lifecycle. Test on representative ABRIM data and target GPU before production readiness.
+
+**Design-only draft:** checkpoint retention/selection integration, inference, metric extraction and dashboard execution remain implementation tasks.
 
 ## Image-similarity metrics: scientific definitions (planned, not coded)
 
@@ -110,7 +139,7 @@ The scaffold enforces **identical (case_id, chunk_id) coverage** across scenario
 
 Report the full metric vector and per-combination score, not just the composite. Investigate confidence intervals, clinically relevant anatomy, vessels/noise, and downstream SWI/QSM outputs before final model selection. The independent test cohort is reserved exclusively for evaluation **after** the chosen checkpoint and calibration are frozen.
 
-## Implemented: dependency-free scoring report
+## Implemented in PR #14: eval-only dependency-free scoring report
 
 Already-measured input CSV must have columns:
 
@@ -162,11 +191,11 @@ Include a separately validated phase bounds object before reporting phase scores
 
 ### Outstanding work before the draft is merge-ready
 
-- Implement deterministic TensorFlow model-inference runner for all validation chunks and the seven explicit echo configurations, with preprocessing-identity and checkpoint validation.
+- Implement deterministic TensorFlow model-inference runner for all evaluation-partition chunks and the seven explicit echo configurations, with preprocessing-identity and checkpoint validation.
 - Compute image metrics with version-pinned dependencies, mask/ROI rules, native-resolution handling, phase policy, and LPIPS backend; validate against analytical and real MRI examples.
 - Persist independent per-scan metric tables and provenance (TE values, protocol version, calibration SHA, generator checkpoint, subject/patient key, mask/scale policy); add uncertainty and error review.
 - Add optional seven-scenario selection and results panel to the dashboard. Avoid running seven costly inferences every epoch without an explicit user opt-in.
 - Decide **after calibration and scientific review** whether an opt-in score-based best-checkpoint and early-stopping policy is justified; maintain backwards-compatible MAE-based resume and existing checkpoint paths.
-- Run the frozen final checkpoint on the held-out test partition without re-optimizing the score, then evaluate downstream SWI/QSM reconstructions and blinded clinical reviews.
+- Outside this tranche benchmark, reserve the held-out test partition for a separate final assessment and downstream SWI/QSM reconstructions and blinded clinical reviews.
 
 The intent of this draft PR is review of scenario definitions, scientific validity and a safe reporting interface **before** changing production checkpoint selection.
