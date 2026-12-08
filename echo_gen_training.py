@@ -33,10 +33,12 @@ def _validate_case_all_plane_rotation_spacing(case_id: str) -> tuple[float, floa
 
 
 def configure_training_devices():
-    requested = PIPELINE_ACTION in {'train', 'all'}
+    requested = PIPELINE_ACTION in {'train', 'all', 'inference'}
     if TRAINING_DEVICE_MODE not in {'dual_gpu', 'single_gpu', 'cpu'}:
         raise ValueError(f'Unknown TRAINING_DEVICE_MODE: {TRAINING_DEVICE_MODE}')
     mode = TRAINING_DEVICE_MODE if requested else 'cpu'
+    if PIPELINE_ACTION == 'inference' and mode == 'dual_gpu':
+        mode = 'single_gpu'
     # get_visible_devices also respects GPUs hidden by an earlier tf.config call.
     # This query does not initialize logical devices or allocate GPU memory.
     visible = tf.config.get_visible_devices('GPU')
