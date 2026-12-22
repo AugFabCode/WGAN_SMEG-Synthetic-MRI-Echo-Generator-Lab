@@ -1,5 +1,6 @@
 """Local Echo Gen dashboard; standard library only. Start in the training environment."""
 import argparse
+import echo_gen_inference as inference
 from echo_gen_events import parse_log_events
 import csv
 import io
@@ -34,10 +35,29 @@ class Jobs:
         self.lock = threading.Lock()
 
     def start(self, action, config):
-        if action not in ('prepare', 'train'): raise ValueError('Invalid action')
+        if action not in ('prepare', 'train', 'inference'): raise ValueError('Invalid action')
         with self.lock:
             if self.process and self.process.poll() is None: raise ValueError('A job is already running')
             if (self.project / '.echo_gen_job.lock').exists(): raise ValueError('A job owns the project lock; see terminal/README')
+            if action == 'inference':
+                request = inference.prepare_request(self.project, config)
+                directory = inference.report_root(self.project) / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '_' + secrets.token_hex(4))
+                directory.mkdir(parents=True)
+                request_path = directory / 'request.json'
+                inference.atomic_json(request_path, request)
+                self.log = directory / 'worker.log'
+                self.action = action
+                self.settings = None
+                self.run_name = directory.name
+                self.stop_requested = False
+                self.previews = {}
+                self.preview_versions = {}
+                self.preview_token = None
+                with self.log.open('wb') as log:
+                    self.process = subprocess.Popen(
+                        [sys.executable, '-u', str(HERE / 'echo_gen_inference.py'), str(self.project), str(request_path)],
+                        stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                return
             directory = self.project / 'training' / 'SWI-CEASET-ABRIM-V8'
             directory.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '_' + secrets.token_hex(3)
@@ -71,10 +91,13 @@ class Jobs:
 
     def stop(self):
         with self.lock:
-            if self.action != 'train' or not self.process or self.process.poll() is not None:
-                raise ValueError('No active training job to stop')
+            if self.action not in ('train', 'inference') or not self.process or self.process.poll() is not None:
+                raise ValueError('No active training or inference job to stop')
             if not self.stop_requested:
-                self.process.send_signal(signal.SIGINT)
+                if self.action == 'inference':
+                    os.killpg(self.process.pid, signal.SIGINT)
+                else:
+                    self.process.send_signal(signal.SIGINT)
                 self.stop_requested = True
 
     def status(self, include_log=False):
@@ -157,6 +180,12 @@ def serve(project, port):
             if path == '/':
                 page = (HERE/'echo_gen_dashboard.html').read_text().replace('__TOKEN__',token)
                 return self.reply(200,page,'text/html')
+            if path == '/inference':
+                return self.reply(200,(HERE/'echo_gen_inference_dashboard.html').read_text().replace('__TOKEN__',token),'text/html')
+            if path == '/api/inference/runs':
+                return self.reply(200,inference.inventory(project))
+            if path == '/api/inference/reports':
+                return self.reply(200,inference.reports(project))
             if path == '/api/defaults': return self.reply(200,json.loads((HERE/'echo_gen_defaults.json').read_text()))
             # The dashboard is local-only and guarded by the same strict Host check
             # as the HTML. Same-origin JS can refresh the in-memory CSRF token after

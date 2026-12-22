@@ -1,0 +1,158 @@
+"""Read-only checkpoint inventory and isolated evaluation job orchestration."""
+import argparse
+import csv
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import uuid
+
+from echo_gen_extrapolation_benchmark import TASKS, select_tasks, frozen_bounds
+
+PROFILE = "SWI-CEASET-ABRIM-V8"
+HERE = Path(__file__).resolve().parent
+MODALITIES = ("magnitude", "phase")
+
+
+def digest(path):
+    with Path(path).open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def inventory(project):
+    project = Path(project)
+    result = []
+    for modality in MODALITIES:
+        root = project / "models" / PROFILE / modality
+        for config in sorted(root.glob("configuration_*.json")):
+            run = config.stem.removeprefix("configuration_")
+            history = project / "training" / PROFILE / modality / f"history_{run}.csv"
+            try:
+                saved = json.loads(config.read_text())
+                if saved.get("RUN_NAME") != run:
+                    raise ValueError("Run identity mismatch")
+                with history.open() as stream:
+                    rows = list(csv.DictReader(stream))
+                candidates = []
+                seen = set()
+                for row in rows:
+                    epoch = int(row["epoch"])
+                    if epoch in seen:
+                        raise ValueError("Duplicate epoch in history")
+                    seen.add(epoch)
+                    loss = float(row["g_total"])
+                    path = root / f"generator_{run}_epoch{epoch:03d}.weights.h5"
+                    if epoch > 0 and math.isfinite(loss) and int(row["batches"]) > 0 and path.is_file():
+                        candidates.append(dict(epoch=epoch, loss=loss, file=str(path)))
+                candidates.sort(key=lambda c: (c["loss"], c["epoch"]))
+                result.append(dict(run=run, modality=modality, candidates=candidates,
+                    config=str(config), hyperparameters=saved.get("TRAINING_HYPERPARAMETERS", {}).get(modality, {}),
+                    settings={k:saved.get(k) for k in ("MODEL_FILTERS", "MODEL_TE_EMBED_DIM",
+                       "TE_EMBEDDING_SCALE_MS", "INPUT_COUNT_PROBABILITIES", "SAMPLING_REGIME_WEIGHTS")}))
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                result.append(dict(run=run, modality=modality, candidates=[], error=str(exc)))
+    return result
+
+
+def report_root(project):
+    return Path(project) / "evaluation" / PROFILE / "inference_dashboard"
+
+
+def reports(project):
+    result = []
+    for path in sorted(report_root(project).glob("*/report.json"), reverse=True):
+        try:
+            result.append(json.loads(path.read_text()))
+        except (OSError, ValueError):
+            continue
+    return result
+
+
+def prepare_request(project, payload):
+    if not isinstance(payload, dict) or payload.get("split", "eval") != "eval":
+        raise ValueError("Only split=eval is supported")
+    n = payload.get("top_n", 10)
+    if type(n) is not int or n < 1:
+        raise ValueError("Top N must be a positive integer")
+    tasks = select_tasks(payload.get("tasks", "all"))
+    selected = payload.get("runs")
+    if not isinstance(selected, list) or not selected:
+        raise ValueError("Select at least one run/modality")
+    known = {(r["run"], r["modality"]): r for r in inventory(project)}
+    groups = []
+    keys = set()
+    calibration = payload.get("calibration")
+    for item in selected:
+        key = (item["run"], item["modality"])
+        if key in keys or key not in known or not known[key]["candidates"]:
+            raise ValueError("Duplicate or unavailable run/modality")
+        keys.add(key)
+        group = known[key]
+        if calibration is not None:
+            frozen_bounds(calibration, key[1])
+        groups.append(group)
+    ranges = payload.get("ranges")
+    if not isinstance(ranges, dict):
+        raise ValueError("Provide fixed normalized intensity ranges by modality")
+    for _, modality in keys:
+        pair = ranges.get(modality)
+        if (not isinstance(pair, list) or len(pair) != 2 or
+                not all(type(v) in (float, int) and math.isfinite(v) for v in pair) or pair[0] >= pair[1]):
+            raise ValueError("Invalid fixed intensity range for " + modality)
+    return dict(groups=groups, top_n=n, tasks=[t.id for t in tasks],
+                calibration=calibration, ranges=ranges, split="eval")
+
+
+def atomic_json(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, allow_nan=False))
+    tmp.replace(path)
+
+
+def execute(project, request_path):
+    project = Path(project).resolve()
+    lock = project / ".echo_gen_job.lock"
+    token = uuid.uuid4().hex
+    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        json.dump(dict(pid=os.getpid(), token=token, action="inference"), stream)
+    try:
+        request = json.loads(Path(request_path).read_text())
+        folder = Path(request_path).parent
+        summaries = []
+        for i, group in enumerate(request["groups"]):
+            # One fresh Python process per saved configuration; avoid stale imported globals.
+            args = folder / f"group_{i}.json"
+            unique = []
+            seen = set()
+            for item in group["candidates"]:
+                sha = digest(item["file"])
+                if sha not in seen:
+                    unique.append(dict(item, digest=sha))
+                    seen.add(sha)
+                if len(unique) == request["top_n"]:
+                    break
+            atomic_json(args, dict(request, groups=[], group=dict(group, candidates=unique)))
+            print(f"[INFERENCE] {group['run']} {group['modality']} selected {len(unique)} / {request['top_n']}", flush=True)
+            out = folder / f"result_{i}.json"
+            subprocess.run([sys.executable, "-u", str(HERE / "echo_gen_inference_worker.py"),
+                            str(project), str(args), str(out)], check=True)
+            summaries.append(json.loads(out.read_text()))
+        atomic_json(folder / "report.json", dict(job=folder.name, state="completed",
+                   protocol="validation_native_axial_v1", groups=summaries,
+                   tasks=request["tasks"], calibration=request["calibration"], ranges=request["ranges"]))
+    finally:
+        if lock.exists() and json.loads(lock.read_text()).get("token") == token:
+            lock.unlink()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("project", type=Path)
+    parser.add_argument("request", type=Path)
+    args = parser.parse_args()
+    execute(args.project, args.request)
