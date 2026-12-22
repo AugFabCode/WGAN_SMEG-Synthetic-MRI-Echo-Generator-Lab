@@ -47,6 +47,7 @@ The training command uses already prepared data; it does not launch preprocessin
 | Guide | Contents |
 |---|---|
 | [Getting started](GETTING_STARTED.md) | Environment, input data, dashboard, CLI and remote access |
+| [Inference and evaluation workflow](INFERENCE_DASHBOARD.md) | Checkpoint selection, shared normalization, metrics, seven fixed tranches and reports |
 | [Pipeline and architecture](PIPELINE.md) | Preprocessing, normalization, generator, critic, losses and validation |
 | [Configuration reference](CONFIGURATION.md) | Supported settings, defaults, overrides, checkpoint identity and resume |
 | [3-D U-Net batching methods](UNET_BATCHING_METHODS.md) | **Supervisor guide:** grid patches vs. mask-cropped full volumes, VRAM trade-offs, alignment, sampling and research comparison |
