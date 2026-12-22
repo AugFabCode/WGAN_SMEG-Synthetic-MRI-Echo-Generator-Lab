@@ -51,7 +51,7 @@ from pathlib import Path
 import os, sys
 
 CEASET_PIPELINE_REVISION = "2026-10-19_ABRIM9_V8_STARTUP_FIX"
-PIPELINE_ACTION = os.environ.get("ECHO_GEN_ACTION", "inspect")  # inspect | prepare | train | all
+PIPELINE_ACTION = os.environ.get("ECHO_GEN_ACTION", "inspect")  # inspect | prepare | train | all | inference
 # Resolve project paths from this notebook's working directory, not a disk name.
 # Jupyter normally starts in the project directory (or a subdirectory).
 # Set ECHO_GEN_PROJECT_ROOT explicitly if Jupyter starts elsewhere.
@@ -141,7 +141,7 @@ else:
           "Device setup will check GPU availability and memory growth.", flush=True)
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-if PIPELINE_ACTION not in {"inspect", "prepare", "train", "all"}:
+if PIPELINE_ACTION not in {"inspect", "prepare", "train", "all", "inference"}:
     raise ValueError("Invalid PIPELINE_ACTION")
 if PHASE_MODE not in {"existing", "compute", "auto"}:
     raise ValueError("Invalid PHASE_MODE")
