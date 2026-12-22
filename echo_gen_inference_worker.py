@@ -6,11 +6,31 @@ import os
 from pathlib import Path
 import sys
 
-from echo_gen_inference import atomic_json, digest, HERE
+from echo_gen_inference import (atomic_json, digest, HERE, ms_ssim_protocol,
+                                DEFAULT_MS_SSIM_SCALES, validate_ms_ssim_calibration)
 from echo_gen_extrapolation_benchmark import aggregate, select_tasks, METRICS
 
 
-def image_metrics(x, y, mask, axis, bounds, lpips_model):
+def validate_slice_size(shape, protocol):
+    if min(shape) < protocol["min_slice_size"]:
+        raise ValueError(
+            f"Native axial slice {tuple(shape)} too small for MS-SSIM with "
+            f"{protocol['scales']} scales (minimum {protocol['min_slice_size']} px). "
+            "Choose fewer MS-SSIM scales in the Inference Dashboard for the whole evaluation job."
+        )
+    if min(shape) < 32:
+        raise ValueError(f"Native axial slice {tuple(shape)} too small for LPIPS (minimum 32 px).")
+
+
+def compute_ms_ssim(tf, u, v, protocol):
+    return tf.image.ssim_multiscale(
+        u[None,...,None], v[None,...,None], max_val=1.,
+        power_factors=protocol["power_factors"],
+        filter_size=protocol["filter_size"],
+        filter_sigma=protocol["filter_sigma"])
+
+
+def image_metrics(x, y, mask, axis, bounds, lpips_model, protocol):
     import numpy as np
     import tensorflow as tf
     import torch
@@ -31,8 +51,7 @@ def image_metrics(x, y, mask, axis, bounds, lpips_model):
     x = np.moveaxis(np.where(mask, x, low), axis, 0)
     y = np.moveaxis(np.where(mask, y, low), axis, 0)
     mask = np.moveaxis(mask, axis, 0)
-    if min(x.shape[1:]) < 176:
-        raise ValueError("Native slice too small for standard five-scale MS-SSIM (>=176 px); use an appropriate prepared geometry")
+    validate_slice_size(x.shape[1:], protocol)
     ssim, multi, perceptual = [], [], []
     for i in np.flatnonzero(mask.any(axis=(1,2))):
         u, v = ((z[i]-low)/data_range for z in (x,y))
@@ -42,8 +61,7 @@ def image_metrics(x, y, mask, axis, bounds, lpips_model):
             raise ValueError("Image outside declared fixed intensity range")
         ssim.append(float(structural_similarity(u, v, data_range=1.,
                     gaussian_weights=True, sigma=1.5, use_sample_covariance=False)))
-        multi.append(float(tf.image.ssim_multiscale(
-            u[None,...,None], v[None,...,None], max_val=1.).numpy()[0]))
+        multi.append(float(compute_ms_ssim(tf, u, v, protocol).numpy()[0]))
         with torch.inference_mode():
             tensors = [torch.from_numpy(np.ascontiguousarray(z*2-1, dtype=np.float32))[None,None].repeat(1,3,1,1)
                        for z in (u,v)]
@@ -57,6 +75,10 @@ def image_metrics(x, y, mask, axis, bounds, lpips_model):
 
 def main(project, args, output):
     request = json.loads(args.read_text())
+    protocol = ms_ssim_protocol(request.get("ms_ssim_scales", DEFAULT_MS_SSIM_SCALES))
+    validate_ms_ssim_calibration(request["calibration"], protocol)
+    print(f"[INFERENCE] MS-SSIM: {protocol['scales']} scales, "
+          f"{protocol['downsamplings']} downsamplings, minimum {protocol['min_slice_size']} px", flush=True)
     group = request["group"]
     saved = json.loads(Path(group["config"]).read_text())
     if saved.get("RUN_NAME") != group["run"]:
@@ -104,7 +126,7 @@ def main(project, args, output):
     total = len(subset)*len(tasks)*len(group["candidates"])
     done = 0
     csv_path = output.with_suffix(".csv")
-    fields = ["checkpoint","modality","case_id","chunk_id","combination","split","exact_match",*METRICS]
+    fields = ["checkpoint","modality","case_id","chunk_id","combination","split","exact_match","metric_protocol","ms_ssim_scales",*METRICS]
     with csv_path.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
@@ -130,10 +152,11 @@ def main(project, args, output):
                     with tf.device(t.GENERATOR_DEVICE):
                         fake = generator({k:tf.convert_to_tensor(v[None,...],dtype=tf.float32)
                                           for k,v in inputs.items()}, training=False).numpy()[0]
-                    values = image_metrics(target,fake,inputs["brain_mask"],axes[case],request["ranges"][mod],model)
+                    values = image_metrics(target,fake,inputs["brain_mask"],axes[case],request["ranges"][mod],model,protocol)
                     result = dict(checkpoint=f"epoch{candidate['epoch']:03d}", modality=mod,
                                   case_id=case, chunk_id=str(row.chunk_id), combination=task.id,
-                                  split="eval", exact_match=values["rmse"] == 0, **values)
+                                  split="eval", exact_match=values["rmse"] == 0,
+                                  metric_protocol=protocol["id"], ms_ssim_scales=protocol["scales"], **values)
                     writer.writerow(result)
                     rows.append(result)
                     done += 1
@@ -148,7 +171,7 @@ def main(project, args, output):
     report.update(run=group["run"], modality=mod, candidates=group["candidates"],
                   hyperparameters=group["hyperparameters"], settings=group["settings"],
                   data_fingerprints=fingerprints, coverage=done, expected=total,
-                  full_tranches=len(tasks)==7,
+                  full_tranches=len(tasks)==7, ms_ssim=protocol,
                   versions=dict(tf=tf.__version__, torch=torch.__version__, skimage=skimage.__version__))
     atomic_json(output,report)
 
