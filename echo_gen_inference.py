@@ -16,6 +16,30 @@ from echo_gen_extrapolation_benchmark import TASKS, select_tasks, frozen_bounds
 PROFILE = "SWI-CEASET-ABRIM-V8"
 HERE = Path(__file__).resolve().parent
 MODALITIES = ("magnitude", "phase")
+DEFAULT_MS_SSIM_SCALES = 4
+MS_SSIM_WEIGHTS = (0.0448, 0.2856, 0.3001, 0.2363, 0.1333)
+MS_SSIM_FILTER_SIZE = 11
+
+
+def ms_ssim_protocol(scales=DEFAULT_MS_SSIM_SCALES):
+    """Fixed native-resolution metric definition shared by coordinator and worker."""
+    if type(scales) is not int or not 2 <= scales <= 5:
+        raise ValueError("MS-SSIM scales must be an integer from 2 to 5")
+    weights = MS_SSIM_WEIGHTS[:scales]
+    if scales < 5:
+        weights = tuple(w / sum(weights) for w in weights)
+    # Conservative minimum: each factor-of-two reduction leaves an 11px window.
+    return dict(id=f"validation_native_axial_ms_ssim{scales}_v2",
+                scales=scales, downsamplings=scales - 1,
+                power_factors=list(weights), filter_size=MS_SSIM_FILTER_SIZE,
+                filter_sigma=1.5, min_slice_size=MS_SSIM_FILTER_SIZE * 2**(scales - 1))
+
+
+def validate_ms_ssim_calibration(calibration, protocol):
+    if calibration is not None and (not isinstance(calibration, dict)
+            or calibration.get("metric_protocol") != protocol["id"]):
+        raise ValueError("Frozen calibration must declare metric_protocol="
+                         + protocol["id"] + " and be derived using that protocol")
 
 
 def digest(path):
@@ -81,6 +105,7 @@ def prepare_request(project, payload):
     n = payload.get("top_n", 10)
     if type(n) is not int or n < 1:
         raise ValueError("Top N must be a positive integer")
+    protocol = ms_ssim_protocol(payload.get("ms_ssim_scales", DEFAULT_MS_SSIM_SCALES))
     tasks = select_tasks(payload.get("tasks", "all"))
     selected = payload.get("runs")
     if not isinstance(selected, list) or not selected:
@@ -89,6 +114,7 @@ def prepare_request(project, payload):
     groups = []
     keys = set()
     calibration = payload.get("calibration")
+    validate_ms_ssim_calibration(calibration, protocol)
     for item in selected:
         key = (item["run"], item["modality"])
         if key in keys or key not in known or not known[key]["candidates"]:
@@ -107,7 +133,7 @@ def prepare_request(project, payload):
                 not all(type(v) in (float, int) and math.isfinite(v) for v in pair) or pair[0] >= pair[1]):
             raise ValueError("Invalid fixed intensity range for " + modality)
     return dict(groups=groups, top_n=n, tasks=[t.id for t in tasks],
-                calibration=calibration, ranges=ranges, split="eval")
+                calibration=calibration, ranges=ranges, split="eval", ms_ssim_scales=protocol["scales"])
 
 
 def atomic_json(path, data):
@@ -125,6 +151,9 @@ def execute(project, request_path):
         json.dump(dict(pid=os.getpid(), token=token, action="inference"), stream)
     try:
         request = json.loads(Path(request_path).read_text())
+        protocol = ms_ssim_protocol(request.get("ms_ssim_scales", DEFAULT_MS_SSIM_SCALES))
+        validate_ms_ssim_calibration(request["calibration"], protocol)
+        request["ms_ssim_scales"] = protocol["scales"]
         folder = Path(request_path).parent
         summaries = []
         for i, group in enumerate(request["groups"]):
@@ -146,7 +175,7 @@ def execute(project, request_path):
                             str(project), str(args), str(out)], check=True)
             summaries.append(json.loads(out.read_text()))
         atomic_json(folder / "report.json", dict(job=folder.name, state="completed",
-                   protocol="validation_native_axial_v1", groups=summaries,
+                   protocol=protocol["id"], ms_ssim=protocol, groups=summaries,
                    tasks=request["tasks"], calibration=request["calibration"], ranges=request["ranges"]))
     finally:
         if lock.exists() and json.loads(lock.read_text()).get("token") == token:
