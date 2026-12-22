@@ -21,15 +21,19 @@ MS_SSIM_WEIGHTS = (0.0448, 0.2856, 0.3001, 0.2363, 0.1333)
 MS_SSIM_FILTER_SIZE = 11
 
 
-def ms_ssim_protocol(scales=DEFAULT_MS_SSIM_SCALES):
+def ms_ssim_protocol(scales=DEFAULT_MS_SSIM_SCALES, normalization_mode="reference"):
     """Fixed native-resolution metric definition shared by coordinator and worker."""
     if type(scales) is not int or not 2 <= scales <= 5:
         raise ValueError("MS-SSIM scales must be an integer from 2 to 5")
+    if normalization_mode not in ("reference", "fixed"):
+        raise ValueError("Normalization mode must be reference or fixed")
     weights = MS_SSIM_WEIGHTS[:scales]
     if scales < 5:
         weights = tuple(w / sum(weights) for w in weights)
     # Conservative minimum: each factor-of-two reduction leaves an 11px window.
-    return dict(id=f"validation_native_axial_ms_ssim{scales}_v2",
+    return dict(id=f"validation_native_axial_ms_ssim{scales}_{normalization_mode}_v3",
+                normalization_mode=normalization_mode,
+                structural_range_policy="clip_0_1", voxel_error_domain="shared_normalized_unclipped",
                 scales=scales, downsamplings=scales - 1,
                 power_factors=list(weights), filter_size=MS_SSIM_FILTER_SIZE,
                 filter_sigma=1.5, min_slice_size=MS_SSIM_FILTER_SIZE * 2**(scales - 1))
@@ -105,7 +109,8 @@ def prepare_request(project, payload):
     n = payload.get("top_n", 10)
     if type(n) is not int or n < 1:
         raise ValueError("Top N must be a positive integer")
-    protocol = ms_ssim_protocol(payload.get("ms_ssim_scales", DEFAULT_MS_SSIM_SCALES))
+    protocol = ms_ssim_protocol(payload.get("ms_ssim_scales", DEFAULT_MS_SSIM_SCALES),
+                                payload.get("normalization_mode", "reference"))
     tasks = select_tasks(payload.get("tasks", "all"))
     selected = payload.get("runs")
     if not isinstance(selected, list) or not selected:
@@ -124,16 +129,21 @@ def prepare_request(project, payload):
         if calibration is not None:
             frozen_bounds(calibration, key[1])
         groups.append(group)
-    ranges = payload.get("ranges")
-    if not isinstance(ranges, dict):
-        raise ValueError("Provide fixed normalized intensity ranges by modality")
-    for _, modality in keys:
-        pair = ranges.get(modality)
-        if (not isinstance(pair, list) or len(pair) != 2 or
-                not all(type(v) in (float, int) and math.isfinite(v) for v in pair) or pair[0] >= pair[1]):
-            raise ValueError("Invalid fixed intensity range for " + modality)
+    ranges = {}
+    if protocol["normalization_mode"] == "fixed":
+        supplied = payload.get("ranges")
+        if not isinstance(supplied, dict):
+            raise ValueError("Provide fixed normalized intensity ranges by modality")
+        for _, modality in keys:
+            pair = supplied.get(modality)
+            if (not isinstance(pair, list) or len(pair) != 2 or
+                    not all(type(v) in (float, int) and math.isfinite(v) for v in pair)
+                    or pair[0] >= pair[1] or not math.isfinite(pair[1] - pair[0])):
+                raise ValueError("Invalid fixed intensity range for " + modality)
+            ranges[modality] = pair
     return dict(groups=groups, top_n=n, tasks=[t.id for t in tasks],
-                calibration=calibration, ranges=ranges, split="eval", ms_ssim_scales=protocol["scales"])
+                calibration=calibration, ranges=ranges, split="eval", ms_ssim_scales=protocol["scales"],
+                normalization_mode=protocol["normalization_mode"])
 
 
 def atomic_json(path, data):
@@ -151,9 +161,11 @@ def execute(project, request_path):
         json.dump(dict(pid=os.getpid(), token=token, action="inference"), stream)
     try:
         request = json.loads(Path(request_path).read_text())
-        protocol = ms_ssim_protocol(request.get("ms_ssim_scales", DEFAULT_MS_SSIM_SCALES))
+        protocol = ms_ssim_protocol(request.get("ms_ssim_scales", DEFAULT_MS_SSIM_SCALES),
+                                    request.get("normalization_mode", "fixed"))
         validate_ms_ssim_calibration(request["calibration"], protocol)
         request["ms_ssim_scales"] = protocol["scales"]
+        request["normalization_mode"] = protocol["normalization_mode"]
         folder = Path(request_path).parent
         summaries = []
         for i, group in enumerate(request["groups"]):

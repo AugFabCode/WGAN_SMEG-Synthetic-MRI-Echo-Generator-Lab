@@ -1,5 +1,6 @@
 """One isolated saved-run evaluation process. No training or preprocessing."""
 import csv
+from collections import defaultdict
 import hashlib
 import json
 import os
@@ -30,6 +31,60 @@ def compute_ms_ssim(tf, u, v, protocol):
         filter_sigma=protocol["filter_sigma"])
 
 
+RANGE_FIELDS = ("roi_voxels", "reference_below", "reference_above", "prediction_below",
+                "prediction_above", "normalization_low", "normalization_high",
+                "reference_min", "reference_max", "prediction_min", "prediction_max")
+
+
+def normalize_for_evaluation(x, y, mask, bounds, mode):
+    """Use one affine transform, based on the reference alone or a fixed interval."""
+    import numpy as np
+    if mode not in ("reference", "fixed"):
+        raise ValueError("Invalid normalization mode")
+    a, b = x[mask].astype("float64"), y[mask].astype("float64")
+    if a.size == 0 or not np.isfinite(a).all() or not np.isfinite(b).all():
+        raise ValueError("Empty ROI or non-finite prediction/reference")
+    low, high = (float(a.min()), float(a.max())) if mode == "reference" else bounds
+    width = high - low
+    if not np.isfinite(width) or width <= 0:
+        raise ValueError(f"Invalid normalization interval [{low}, {high}]; constant reference ROI")
+    diagnostics = dict(roi_voxels=int(a.size), normalization_low=float(low), normalization_high=float(high),
+                       reference_min=float(a.min()), reference_max=float(a.max()),
+                       prediction_min=float(b.min()), prediction_max=float(b.max()),
+                       reference_below=int(np.count_nonzero(a < low)), reference_above=int(np.count_nonzero(a > high)),
+                       prediction_below=int(np.count_nonzero(b < low)), prediction_above=int(np.count_nonzero(b > high)))
+    # Zero background outside the ROI; original arrays are never modified.
+    u, v = ( (np.where(mask, z, low).astype("float64") - low) / width for z in (x, y))
+    if not np.isfinite(u).all() or not np.isfinite(v).all():
+        raise ValueError("Non-finite shared normalized image")
+    return u, v, diagnostics
+
+
+def normalized_voxel_metrics(a, b):
+    import numpy as np
+    delta = a-b
+    mse = float(np.mean(delta**2))
+    if np.std(a) == 0 or np.std(b) == 0:
+        raise ValueError("NCC undefined for constant ROI")
+    return dict(ncc=float(np.corrcoef(a,b)[0,1]),
+                psnr=120. if mse == 0 else float(-10*np.log10(mse)),
+                mae=float(np.mean(np.abs(delta))), rmse=float(np.sqrt(mse)))
+
+
+def summarize_ranges(rows):
+    by_cell = defaultdict(list)
+    for row in rows:
+        by_cell[(row["checkpoint"], row["combination"])].append(row)
+    result = {}
+    for key, items in by_cell.items():
+        stats = {k: sum(row[k] for row in items) for k in RANGE_FIELDS[:5]}
+        for k in RANGE_FIELDS[5:]:
+            reducer = min if k.endswith(("_low", "_min")) else max
+            stats[k] = reducer(row[k] for row in items)
+        result[key] = stats
+    return result
+
+
 def image_metrics(x, y, mask, axis, bounds, lpips_model, protocol):
     import numpy as np
     import tensorflow as tf
@@ -37,28 +92,17 @@ def image_metrics(x, y, mask, axis, bounds, lpips_model, protocol):
     from skimage.metrics import structural_similarity
     x, y, mask = (np.squeeze(a, axis=-1) for a in (x, y, mask))
     mask = mask > 0.5
-    if not mask.any() or not np.isfinite(x[mask]).all() or not np.isfinite(y[mask]).all():
-        raise ValueError("Empty ROI or non-finite prediction/reference")
-    low, high = bounds
-    data_range = high - low
-    a, b = x[mask].astype("float64"), y[mask].astype("float64")
-    delta = a-b
-    mse = float(np.mean(delta**2))
-    if np.std(a) == 0 or np.std(b) == 0:
-        raise ValueError("NCC undefined for constant ROI")
-    # Full native slices with the same background in both images.
-    # No interpolation, per-image scaling or clipping to conceal overshoot.
-    x = np.moveaxis(np.where(mask, x, low), axis, 0)
-    y = np.moveaxis(np.where(mask, y, low), axis, 0)
+    x, y, diagnostics = normalize_for_evaluation(x, y, mask, bounds, protocol["normalization_mode"])
+    values = normalized_voxel_metrics(x[mask], y[mask])
+    # Structural/perceptual metrics require bounded inputs; clipping is explicit
+    # and accounted for, while voxel errors above retain every overshoot.
+    x = np.moveaxis(np.clip(x, 0., 1.).astype("float32"), axis, 0)
+    y = np.moveaxis(np.clip(y, 0., 1.).astype("float32"), axis, 0)
     mask = np.moveaxis(mask, axis, 0)
     validate_slice_size(x.shape[1:], protocol)
     ssim, multi, perceptual = [], [], []
     for i in np.flatnonzero(mask.any(axis=(1,2))):
-        u, v = ((z[i]-low)/data_range for z in (x,y))
-        # Standard LPIPS and MS-SSIM input domain is fixed [0,1].
-        # Reject out-of-range values instead of silently clipping.
-        if min(u.min(), v.min()) < -1e-6 or max(u.max(), v.max()) > 1+1e-6:
-            raise ValueError("Image outside declared fixed intensity range")
+        u, v = x[i], y[i]
         ssim.append(float(structural_similarity(u, v, data_range=1.,
                     gaussian_weights=True, sigma=1.5, use_sample_covariance=False)))
         multi.append(float(compute_ms_ssim(tf, u, v, protocol).numpy()[0]))
@@ -68,17 +112,18 @@ def image_metrics(x, y, mask, axis, bounds, lpips_model, protocol):
             perceptual.append(float(lpips_model(*tensors).item()))
     # Exact equality is recorded separately and PSNR receives a declared finite ceiling.
     return dict(lpips=float(np.mean(perceptual)), ssim=float(np.mean(ssim)),
-                ms_ssim=float(np.mean(multi)), ncc=float(np.corrcoef(a,b)[0,1]),
-                psnr=120. if mse == 0 else float(10*np.log10(data_range**2/mse)),
-                mae=float(np.mean(np.abs(delta))), rmse=float(np.sqrt(mse)))
+                ms_ssim=float(np.mean(multi)), **values, **diagnostics)
 
 
 def main(project, args, output):
     request = json.loads(args.read_text())
-    protocol = ms_ssim_protocol(request.get("ms_ssim_scales", DEFAULT_MS_SSIM_SCALES))
+    protocol = ms_ssim_protocol(request.get("ms_ssim_scales", DEFAULT_MS_SSIM_SCALES),
+                                request.get("normalization_mode", "fixed"))
     validate_ms_ssim_calibration(request["calibration"], protocol)
     print(f"[INFERENCE] MS-SSIM: {protocol['scales']} scales, "
           f"{protocol['downsamplings']} downsamplings, minimum {protocol['min_slice_size']} px", flush=True)
+    print(f"[INFERENCE] Shared normalization: {protocol['normalization_mode']}; "
+          "structural metrics clipped to [0,1], voxel errors unclipped", flush=True)
     group = request["group"]
     saved = json.loads(Path(group["config"]).read_text())
     if saved.get("RUN_NAME") != group["run"]:
@@ -125,8 +170,9 @@ def main(project, args, output):
     rows = []
     total = len(subset)*len(tasks)*len(group["candidates"])
     done = 0
+    affected = 0
     csv_path = output.with_suffix(".csv")
-    fields = ["checkpoint","modality","case_id","chunk_id","combination","split","exact_match","metric_protocol","ms_ssim_scales",*METRICS]
+    fields = ["checkpoint","modality","case_id","chunk_id","combination","split","exact_match","metric_protocol","ms_ssim_scales","normalization_mode",*METRICS,*RANGE_FIELDS]
     with csv_path.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
@@ -152,26 +198,42 @@ def main(project, args, output):
                     with tf.device(t.GENERATOR_DEVICE):
                         fake = generator({k:tf.convert_to_tensor(v[None,...],dtype=tf.float32)
                                           for k,v in inputs.items()}, training=False).numpy()[0]
-                    values = image_metrics(target,fake,inputs["brain_mask"],axes[case],request["ranges"][mod],model,protocol)
+                    try:
+                        values = image_metrics(target,fake,inputs["brain_mask"],axes[case],
+                                               request["ranges"].get(mod),model,protocol)
+                    except (ValueError, FloatingPointError) as exc:
+                        raise ValueError(f"{mod} epoch {candidate['epoch']} case {case} chunk "
+                                         f"{row.chunk_id} {task.id}: {exc}") from exc
+                    if any(values[k] for k in RANGE_FIELDS[1:5]):
+                        affected += 1
+                        if affected == 1:
+                            print(f"[INFERENCE] First clipped structural input: case {case} chunk {row.chunk_id} "
+                                  f"{task.id}, interval [{values['normalization_low']}, {values['normalization_high']}], "
+                                  f"prediction [{values['prediction_min']}, {values['prediction_max']}]", flush=True)
                     result = dict(checkpoint=f"epoch{candidate['epoch']:03d}", modality=mod,
                                   case_id=case, chunk_id=str(row.chunk_id), combination=task.id,
                                   split="eval", exact_match=values["rmse"] == 0,
-                                  metric_protocol=protocol["id"], ms_ssim_scales=protocol["scales"], **values)
+                                  metric_protocol=protocol["id"], ms_ssim_scales=protocol["scales"],
+                                  normalization_mode=protocol["normalization_mode"], **values)
                     writer.writerow(result)
                     rows.append(result)
                     done += 1
                     if done == total or done % 10 == 0:
                         stream.flush()
-                        print(f"[INFERENCE] {mod} {group['run']} {done}/{total} {task.id}", flush=True)
+                        print(f"[INFERENCE] {mod} {group['run']} {done}/{total} {task.id} · clipped samples: {affected}", flush=True)
             del generator
             tf.keras.backend.clear_session()
     if done != total:
         raise RuntimeError("Incomplete manifest coverage")
     report = aggregate(rows,tasks,request["calibration"])
+    range_stats = summarize_ranges(rows)
+    for checkpoint in report["results"]:
+        for cell in checkpoint["combinations"]:
+            cell["range_diagnostics"] = range_stats[(checkpoint["checkpoint"], cell["combination"])]
     report.update(run=group["run"], modality=mod, candidates=group["candidates"],
                   hyperparameters=group["hyperparameters"], settings=group["settings"],
                   data_fingerprints=fingerprints, coverage=done, expected=total,
-                  full_tranches=len(tasks)==7, ms_ssim=protocol,
+                  full_tranches=len(tasks)==7, ms_ssim=protocol, clipped_samples=affected,
                   versions=dict(tf=tf.__version__, torch=torch.__version__, skimage=skimage.__version__))
     atomic_json(output,report)
 

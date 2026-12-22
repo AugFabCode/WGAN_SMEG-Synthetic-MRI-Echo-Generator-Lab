@@ -12,7 +12,9 @@ from unittest.mock import patch, Mock
 
 from echo_gen_inference import (PROFILE, digest, inventory, prepare_request,
                                 ms_ssim_protocol)
-from echo_gen_inference_worker import validate_slice_size, compute_ms_ssim
+from echo_gen_inference_worker import (validate_slice_size, compute_ms_ssim,
+                                       normalize_for_evaluation, normalized_voxel_metrics,
+                                       summarize_ranges)
 
 
 class InferenceInventoryTests(unittest.TestCase):
@@ -64,6 +66,12 @@ class InferenceInventoryTests(unittest.TestCase):
         self.assertEqual(request["top_n"],10)
         self.assertEqual(len(request["tasks"]),7)
         self.assertEqual(request["ms_ssim_scales"], 4)
+        self.assertEqual(request["normalization_mode"], "reference")
+        self.assertEqual(request["ranges"], {})
+        self.assertEqual(prepare_request(self.root, dict(payload, normalization_mode="fixed"))["ranges"], payload["ranges"])
+        for options in ({"normalization_mode":"invalid"}, {"normalization_mode":"fixed", "ranges":{}}, {"normalization_mode":"fixed", "ranges":{"magnitude":[2,1]}}):
+            with self.assertRaises(ValueError):
+                prepare_request(self.root, dict(payload, **options))
         for scales in (2, 3, 4, 5):
             self.assertEqual(prepare_request(self.root, dict(payload, ms_ssim_scales=scales))["ms_ssim_scales"], scales)
         for scales in (1, 6, True, 4.0, "4", None):
@@ -82,6 +90,9 @@ class InferenceInventoryTests(unittest.TestCase):
                    "ranges": {"magnitude": [0, 2]},
                    "calibration": {"version": "test", "source_split": "external",
                                    "frozen": True, "bounds": {"magnitude": {k: [0, 1] for k in METRICS}}}}
+        with self.assertRaisesRegex(ValueError, "metric_protocol"):
+            prepare_request(self.root, payload)
+        payload["calibration"]["metric_protocol"] = ms_ssim_protocol(4, "fixed")["id"]
         with self.assertRaisesRegex(ValueError, "metric_protocol"):
             prepare_request(self.root, payload)
         payload["calibration"]["metric_protocol"] = ms_ssim_protocol(5)["id"]
@@ -138,6 +149,55 @@ class MsSsimProtocolTests(unittest.TestCase):
                     different = float(compute_ms_ssim(tf, x, y, protocol).numpy()[0])
                 self.assertAlmostEqual(identical, 1., places=5)
                 self.assertTrue(0 <= different < identical)
+
+
+@unittest.skipUnless(importlib.util.find_spec("numpy"), "NumPy unavailable")
+class SharedNormalizationTests(unittest.TestCase):
+    def test_reference_transform_preserves_prediction_errors(self):
+        import numpy as np
+        x = np.array([2., 4., 6., 999.])
+        y = np.array([0., 4., 10., -999.])
+        mask = np.array([True, True, True, False])
+        u, v, diag = normalize_for_evaluation(x, y, mask, None, "reference")
+        np.testing.assert_allclose(u, [0., .5, 1., 0.])
+        np.testing.assert_allclose(v, [-.5, .5, 2., 0.])
+        self.assertEqual(diag["prediction_below"], 1)
+        self.assertEqual(diag["prediction_above"], 1)
+        self.assertEqual(diag["roi_voxels"], 3)
+        self.assertEqual(diag["reference_above"], 0)
+        self.assertEqual(diag["prediction_min"], 0.)
+        # Raw errors must not use clipped copies.
+        metrics = normalized_voxel_metrics(u[mask], v[mask])
+        self.assertAlmostEqual(metrics["mae"], .5)
+        self.assertAlmostEqual(metrics["rmse"], (1.25/3)**.5)
+        self.assertAlmostEqual(metrics["psnr"], -10*np.log10(1.25/3))
+        self.assertEqual(y[2], 10.)
+        _, v2, diag2 = normalize_for_evaluation(x, y+5, mask, None, "reference")
+        self.assertEqual(diag2["normalization_high"], diag["normalization_high"])
+        self.assertAlmostEqual(v2[2]-v[2], 1.25)
+
+    def test_fixed_mode_and_diagnostics_aggregation(self):
+        import numpy as np
+        x = np.array([1., 3., 5.])
+        y = np.array([0., 5., 7.])
+        u, v, diag = normalize_for_evaluation(x, y, np.ones(3, dtype=bool), [1., 5.], "fixed")
+        np.testing.assert_allclose(u, [0., .5, 1.])
+        np.testing.assert_allclose(v, [-.25, 1., 1.5])
+        row = dict(checkpoint="epoch001", combination="TE1_to_TE6", **diag)
+        stats = summarize_ranges([row, row, dict(row, checkpoint="epoch002")])
+        self.assertEqual(stats[("epoch001", "TE1_to_TE6")]["prediction_above"], 2)
+        self.assertEqual(stats[("epoch002", "TE1_to_TE6")]["roi_voxels"], 3)
+        self.assertEqual(stats[("epoch001", "TE1_to_TE6")]["prediction_max"], 7.)
+
+    def test_rejects_empty_nonfinite_and_constant_reference(self):
+        import numpy as np
+        for x, y, mask in (
+            ([1., 2.], [1., 2.], [False, False]),
+            ([1., 2.], [1., np.nan], [True, True]),
+            ([1., 1.], [1., 2.], [True, True]),
+        ):
+            with self.assertRaises(ValueError):
+                normalize_for_evaluation(np.array(x), np.array(y), np.array(mask), None, "reference")
 
 
 if __name__ == "__main__":
