@@ -1,5 +1,6 @@
 import csv
 import hashlib
+import importlib.util
 import os
 import subprocess
 import sys
@@ -7,9 +8,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
-from echo_gen_inference import PROFILE, digest, inventory, prepare_request
+from echo_gen_inference import (PROFILE, digest, inventory, prepare_request,
+                                ms_ssim_protocol)
+from echo_gen_inference_worker import validate_slice_size, compute_ms_ssim
 
 
 class InferenceInventoryTests(unittest.TestCase):
@@ -60,6 +63,12 @@ class InferenceInventoryTests(unittest.TestCase):
         request = prepare_request(self.root,payload)
         self.assertEqual(request["top_n"],10)
         self.assertEqual(len(request["tasks"]),7)
+        self.assertEqual(request["ms_ssim_scales"], 4)
+        for scales in (2, 3, 4, 5):
+            self.assertEqual(prepare_request(self.root, dict(payload, ms_ssim_scales=scales))["ms_ssim_scales"], scales)
+        for scales in (1, 6, True, 4.0, "4", None):
+            with self.assertRaisesRegex(ValueError, "MS-SSIM scales"):
+                prepare_request(self.root, dict(payload, ms_ssim_scales=scales))
         for split in ("training","test"):
             with self.assertRaises(ValueError):
                 prepare_request(self.root,dict(payload,split=split))
@@ -67,10 +76,68 @@ class InferenceInventoryTests(unittest.TestCase):
             prepare_request(self.root,dict(payload,top_n=0))
         self.assertEqual(prepare_request(self.root,dict(payload,top_n=1))["top_n"],1)
 
+    def test_calibration_requires_matching_protocol(self):
+        from echo_gen_extrapolation_benchmark import METRICS
+        payload = {"runs": [{"run": "run", "modality": "magnitude"}],
+                   "ranges": {"magnitude": [0, 2]},
+                   "calibration": {"version": "test", "source_split": "external",
+                                   "frozen": True, "bounds": {"magnitude": {k: [0, 1] for k in METRICS}}}}
+        with self.assertRaisesRegex(ValueError, "metric_protocol"):
+            prepare_request(self.root, payload)
+        payload["calibration"]["metric_protocol"] = ms_ssim_protocol(5)["id"]
+        with self.assertRaisesRegex(ValueError, "metric_protocol"):
+            prepare_request(self.root, payload)
+        payload["calibration"]["metric_protocol"] = ms_ssim_protocol(4)["id"]
+        self.assertEqual(prepare_request(self.root, payload)["ms_ssim_scales"], 4)
+
     def test_duplicate_run_rejected(self):
         item = {"run":"run","modality":"magnitude"}
         with self.assertRaises(ValueError):
             prepare_request(self.root,{"runs":[item,item],"ranges":{"magnitude":[0,2]}})
+
+
+class MsSsimProtocolTests(unittest.TestCase):
+    def test_fixed_weights_and_scale_geometry(self):
+        for scales, minimum in ((2, 22), (3, 44), (4, 88), (5, 176)):
+            with self.subTest(scales=scales):
+                protocol = ms_ssim_protocol(scales)
+                self.assertEqual(protocol["downsamplings"], scales - 1)
+                self.assertEqual(protocol["min_slice_size"], minimum)
+                self.assertEqual(len(protocol["power_factors"]), scales)
+                self.assertAlmostEqual(sum(protocol["power_factors"]), 1., places=3)
+                validate_slice_size((max(32, minimum), 200), protocol)
+                with self.assertRaisesRegex(ValueError, "too small"):
+                    validate_slice_size((minimum - 1, 200), protocol)
+        with self.assertRaisesRegex(ValueError, "LPIPS"):
+            validate_slice_size((31, 64), ms_ssim_protocol(2))
+        self.assertNotEqual(ms_ssim_protocol(4)["id"], ms_ssim_protocol(5)["id"])
+
+    def test_tensorflow_call_uses_selected_weights(self):
+        tf = Mock()
+        # Mock indexing of batch/channel axes, without importing ML dependencies.
+        from unittest.mock import MagicMock
+        x, y = MagicMock(), MagicMock()
+        protocol = ms_ssim_protocol(4)
+        compute_ms_ssim(tf, x, y, protocol)
+        tf.image.ssim_multiscale.assert_called_once_with(
+            x[None, ..., None], y[None, ..., None], max_val=1.,
+            power_factors=protocol["power_factors"], filter_size=11, filter_sigma=1.5)
+
+    @unittest.skipUnless(importlib.util.find_spec("tensorflow"), "TensorFlow unavailable")
+    def test_tensorflow_native_patch_numerics(self):
+        import numpy as np
+        import tensorflow as tf
+        rng = np.random.default_rng(42)
+        for scales, size in ((2, 32), (3, 64), (4, 96), (5, 176)):
+            with self.subTest(scales=scales):
+                x = rng.random((size, size), dtype=np.float32)
+                y = 0.8 * x + 0.1
+                protocol = ms_ssim_protocol(scales)
+                with tf.device("/CPU:0"):
+                    identical = float(compute_ms_ssim(tf, x, x, protocol).numpy()[0])
+                    different = float(compute_ms_ssim(tf, x, y, protocol).numpy()[0])
+                self.assertAlmostEqual(identical, 1., places=5)
+                self.assertTrue(0 <= different < identical)
 
 
 if __name__ == "__main__":
